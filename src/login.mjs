@@ -47,6 +47,7 @@ import {
 
 import { generateDpopKeyPair, importDpopKey, signDpop, signHuaweiRequest } from "./crypto.mjs"
 import { subscribeClientModelInfo } from "./maas.mjs"
+import { redactSummary } from "./redact.mjs"
 
 // ── ① 云端登记 state ──────────────────────────────────────────────
 
@@ -108,7 +109,7 @@ async function exchangeToken(code, codeVerifier, dpopPrivateJwk) {
   })
   const text = await r.text()
   if (!r.ok) {
-    throw new Error(`华为云 token 交换失败：HTTP ${r.status} ${text.slice(0, 200)}`)
+    throw new Error(`华为云 token 交换失败：HTTP ${r.status} ${redactSummary(text, 200)}`)
   }
   const token = JSON.parse(text)
   const c = token.credentials
@@ -145,7 +146,7 @@ async function fetchModelInfo(cred) {
   })
   const text = await r.text()
   if (!r.ok) {
-    throw new Error(`华为云权限校验失败：HTTP ${r.status} ${text.slice(0, 200)}`)
+    throw new Error(`华为云权限校验失败：HTTP ${r.status} ${redactSummary(text, 200)}`)
   }
 
   const j = JSON.parse(text)
@@ -161,7 +162,7 @@ async function fetchModelInfo(cred) {
       base = sub.maasBaseUrl
     } else {
       throw new Error(
-        "账号未开通 ModelArts MaaS：自动接入失败（" + (sub?.detail ?? "云端未返回 model_info") + "）。请稍后重试。",
+        "账号未开通 ModelArts MaaS：自动接入失败（" + redactSummary(sub?.detail ?? "云端未返回 model_info", 200) + "）。请稍后重试。",
       )
     }
   }
@@ -221,7 +222,7 @@ export async function beginLogin() {
       } catch (e) {
         // MaaS 权限读不到不阻断登录本身 —— 用户可能还没开通，但 STS 凭据有效
         info = {}
-        console.warn(`[officeace] 权限校验失败：${e?.message ?? e}`)
+        console.warn(`[officeace] 权限校验失败：${redactSummary(e?.message ?? e, 200)}`)
       }
       return { ...exchanged, ...info, codeVerifier }
     }
@@ -234,6 +235,17 @@ export async function beginLogin() {
 // ── 续期 ──────────────────────────────────────────────────────────
 
 /**
+ * 服务端是否明确判定 refresh_token 永远失效（过期 / 已被消费 / 单次兑换后重复使用）。
+ * 只有这种失败才该让账号变成「需要重新登录」；网络、超时、5xx、DPoP 临时校验失败
+ * 都保留登录态，由宿主按退避稍后重试。
+ */
+export function isDeadRefreshToken(text) {
+  return /STS5\.1806|invalid refresh token|refresh code has expired|refresh token has been used|invalid_grant/i.test(
+    String(text ?? ""),
+  )
+}
+
+/**
  * 续期的纯协议部分。
  *
  * ⚠ 落盘职责留给调用方（避免同一份凭据被写两处、重复消费一次性 refresh_token）。
@@ -242,7 +254,12 @@ export async function beginLogin() {
  * @param {(next: object) => void} [persist] STS 成功后的立即落盘回调
  */
 async function doRefresh(current, persist) {
-  if (!current.refreshToken) throw new Error("凭据不支持续期，请重新登录")
+  if (!current.refreshToken) {
+    throw Object.assign(new Error("凭据不支持续期，请重新登录"), { signIn: "expired" })
+  }
+  if (!current.dpopPrivateJwk) {
+    throw Object.assign(new Error("OfficeAce 凭据缺少续期所需的 DPoP 私钥，请重新登录"), { signIn: "expired" })
+  }
 
   const privateKey = await importDpopKey(current.dpopPrivateJwk)
   const publicJwk = {
@@ -257,11 +274,11 @@ async function doRefresh(current, persist) {
   // 未带标记的历史果办记录仍使用原来的 AgentArts client。
   const oauthClient = current.oauth_client || current.oauthClient || CLIENT_ID
   if (![CLIENT_ID, "codearts-agent"].includes(oauthClient)) {
-    throw new Error("OfficeAce 凭据的 OAuth client 不受支持，请重新登录")
+    throw Object.assign(new Error("OfficeAce 凭据的 OAuth client 不受支持，请重新登录"), { signIn: "expired" })
   }
   const verifier = current.codeVerifier || current.code_verifier || ""
   if (oauthClient === "codearts-agent" && !verifier) {
-    throw new Error("OfficeAce 的 CodeArts 凭据缺少 PKCE verifier，请重新登录")
+    throw Object.assign(new Error("OfficeAce 的 CodeArts 凭据缺少 PKCE verifier，请重新登录"), { signIn: "expired" })
   }
   const r = await fetch(TOKEN_URL, {
     method: "POST",
@@ -277,13 +294,19 @@ async function doRefresh(current, persist) {
 
   if (!r.ok) {
     const detail = await r.text().catch(() => "")
+    const dead = isDeadRefreshToken(detail)
     console.warn(
-      `[officeace] STS 续期失败 HTTP ${r.status}：${detail.slice(0, 200)}` +
-        "（refresh_token 是一次性的：若报 STS5.1806 已被消费，必须重新登录）",
+      `[officeace] STS 续期失败 HTTP ${r.status}：${redactSummary(detail, 200)}` +
+        (dead
+          ? "（refresh_token 已过期或已被使用，需要重新登录）"
+          : "（暂时失败：保留登录态，稍后重试即可）"),
     )
-    throw Object.assign(new Error("OfficeAce 续期失败，请重新登录"), {
-      signIn: "expired",
-    })
+    if (dead) {
+      throw Object.assign(new Error("OfficeAce 续期失败，请重新登录"), {
+        signIn: "expired",
+      })
+    }
+    throw new Error(`OfficeAce 续期暂时失败（HTTP ${r.status}）：${redactSummary(detail, 120)}`)
   }
 
   const token = await r.json()

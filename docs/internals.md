@@ -4,24 +4,28 @@
 >
 > 这里放的是：协议事实、为什么这么上报、怎么验证、哪些地方故意不做。
 > 每条都尽量带「实测判据」—— 不是推测。
+>
+> 私人仓库，仅限受邀成员使用；非官方插件，与华为云 / OfficeAce / CodeArts 没有隶属或合作关系。
 
 OfficeAce（华为云 AgentArts / MaaS）做成 magpie 供应商插件：华为云 OAuth（PKCE + DPoP）
 登录、实时模型目录与消费倍率、订阅积分分桶、每日签到，以及 Bearer → Basic 的请求接管。
 
 ```
-github:Johorion/magpie-officeace (OfficeAce 0.1.7)  on
+github:MYCF711/magpie-officeace (OfficeAce 0.1.7)  on
   officeace (OfficeAce, 7 models)  signed in as <账号>
 ```
 
 ---
 
-## 这个插件只做一件事
+## 对话转发做什么
 
 OfficeAce 的 `/v2` 端点要 `Authorization: Basic base64(appKey:appSecret)`，
 而 magpie 底下的 AI SDK 只会发 `Bearer` ——
 
-插件把 `Bearer` 改写成 `Basic`，把 `officeace/<id>` 还原成厂商 id，别的原样转发。
-**上游本来就是 OpenAI 协议，没有协议转换。**
+插件把 `Bearer` 改写成 `Basic`，把 `officeace/<id>` 还原成厂商 id；成功响应里的
+`model` 统一回显为请求的公开模型 id（JSON / SSE，缺 `content-type` 时按内容嗅探
+SSE/JSON，纯文本原样透传且不追加 `[DONE]`）。**上游本来就是 OpenAI 协议，
+没有协议转换。**
 
 ---
 
@@ -35,7 +39,7 @@ OfficeAce 的 `/v2` 端点要 `Authorization: Basic base64(appKey:appSecret)`，
 | ④ | `auth.loader(getAuth, provider)` | 请求接管（Bearer → Basic）|
 | ⑤ | `auth.usage(getAuth, provider)` | 订阅积分分桶 |
 | ⑥ | `auth.checkin(getAuth, provider)` | 每日签到（**开关与按钮由宿主提供**；插件只做一次领取，不写定时器）|
-| ⑦ | `provider.models(provider, {auth})` | 每账号目录（失败回退静态表）|
+| ⑦ | `provider.models(provider, {auth})` | 每账号目录（无倍率/零交集回退当前账号原目录，剔除不可用；原目录也空才回退静态表）|
 | ⑧ | `"chat.headers"(input, output)` | 会话保持 |
 | ⑨ | `accountId` / `uid` / `icon` / `maxConcurrency` | 卡片显示名（手机号，IAM 读一次，打码 `138****8000`）/ 身份（华为云 domain id）/ 图标 / 并发 3。取不到手机号才回落到 domain id |
 
@@ -103,6 +107,10 @@ OfficeAce 的 `/v2` 端点要 `Authorization: Basic base64(appKey:appSecret)`，
 `https://api.modelarts-maas.com`。
 
 token 到期前 **10 分钟**（`EXPIRY_LEAD_MS`）自动续期。
+
+续期错误分级（`src/login.mjs` 的 `isDeadRefreshToken()`）：只有服务端明确 `STS5.1806` / `invalid refresh token` / `refresh code has expired` / `refresh token has been used` / `invalid_grant` 才抛 `signIn: "expired"`（账号标记为需要重新登录）；网络错误、超时、5xx、`STS5.1804` 的 DPoP proof 过期、响应异常都保留登录态，由宿主按退避稍后重试。`index.mjs` 的 `auth.refresh` 不再用 catch-all 覆盖错误类型。
+
+对话侧 `APIG.1009` 是模型网关的 Basic AppKey/AppSecret 被拒，与 OAuth/STS 登录态无关：`chatFetch` 不触发 `renew()`（避免白耗一次性 refresh token），错误响应带 `x-magpie-sign-in: kept`，避免宿主把续期后的 401 误标成登录失效；普通 401 仍续期一次重试。
 
 ---
 
@@ -180,14 +188,64 @@ UA 一律在签名算完之后 `set` 进去 —— 这样 `SignedHeaders` 与线
 
 倍率表里另有 2 个 id（`glm-5`、`deepseek-v3.2`）不在注册表里，故不进 7 条。
 
-### 能力字段是声明，不是探测
+### 能力字段：只写有真实来源的值
 
-上游目录**只有 id 和 name，没有能力元数据**（`src/api.mjs` 的注释）。
-所以 `modelEntry()` 里的 `context: 1M` / `output: 128K` / `toolcall: true` /
-`reasoning: true` / `image: false` 是按已知信息**声明**的值 ——
-其中工具调用与推理链有实测支撑，上下文窗口是保守声明。
+上游目录**通常只有 id 和 name，没有能力元数据**（`src/api.mjs` 的注释）。
+OfficeAce 的 7 个已知模型在 `src/constants.mjs` 的 `FALLBACK_MODELS` 里带公开上下文规格
+（与 magpie 模型库同源）：`glm-5.1` 202,752，`deepseek-v4.1-flash` / `kimi-k3` 1,048,576，
+其余 1,000,000；目录条目带真实 `context_length` / `max_input_tokens` / `max_tokens` 时以目录为准。
+`src/model-limits.mjs` 统一归一后写 `limit`：>= 1,000,000 写 1,000,000，< 1,000,000 保留真实值并带 K tag；
+未知模型不写 limit/tag；输出上限不写，不猜 128K。版本对齐（红线五件套）：公开 id `deepseek-v4.1-flash-1017`
+带真实日期版本（2026-12-15 模型实验室指纹判定 1017，概率 87.9%）；`api.id` 保留上游 raw id `deepseek-v4.1-flash`；
+旧 id `deepseek-v4.1-flash` 继续作请求别名；转发前映射回 raw id；2xx JSON/SSE 的 `model` 归一到请求公开 id；
+显示名 `DeepSeek V4.1 Flash 1017` 不带厂商前缀。`deepseek-v4-flash-0731` 显示名 `DeepSeek-V4-Flash-0731`。映射表在
+`src/constants.mjs` 的 `PUBLIC_MODEL_IDS` / `API_MODEL_IDS`，函数在 `src/models.mjs` 的 `publicModelIdOf` /
+`apiModelIdOf`。工具调用与推理链是实测支撑的声明，仍按 `toolcall: true` / `reasoning: true` 写。
 
-改这里要注意：报大了会让用户拿超长上下文去撞上限，报小了白白浪费。
+### 输入模态与思考档（2026-12-18 r10）
+
+OfficeAce 每个模型条目同时写顶层 `tool_call` / `toolcall` / `attachment` / `reasoning` / `modalities` 与
+`capabilities.{temperature,reasoning,attachment,toolcall,efforts,input,output,interleaved}`；有档位的模型才写
+`variants.<level> = { reasoningEffort: level }`，没有档位不写空 `variants`（避免宿主落客户端默认档位）。
+`reasoningLevelsOf` / `variantsOfEfforts` 在 `src/model-limits.mjs`，只接受宿主词表
+`none|min|minimal|low|medium|high|xhigh|max|fast|priority`。
+
+| 模型 | 输入 | 思考档 | 依据 |
+|---|---|---|---|
+| `glm-5.3-flash` | 文本、图片 | `low` / `high` / `max`（不可关） | 智谱 GLM-5.3-Flash 官方文档（OfficeAce 网关未逐项实测） |
+| `deepseek-v4.1-flash-1017` | 文本、图片 | `none` / `low` / `high` / `max`（默认 `high`） | 华为云 MaaS 模型列表 + OpenAI 兼容接口（2026-12-15） |
+| `deepseek-v4-flash-0731` | 文本 | 无强度档 | 华为云 MaaS 模型列表（只声明深度思考开关） |
+| `glm-5.1` | 文本 | 无强度档 | 华为云 MaaS 模型列表（只声明深度思考开关） |
+| `glm-5.2` | 文本 | `none` / `high` / `max`（默认 `max`） | 华为云 MaaS 接口文档；`low`/`medium`→`high`、`xhigh`→`max`，不重复列别名 |
+| `glm-5.3` | 文本 | `low` / `high` / `max`（不可关） | 华为云 MaaS 接口文档 |
+| `kimi-k3` | 文本、图片 | `low` / `high` / `max`（不可关） | 月之暗面 Kimi K3 官方参数（OfficeAce 网关未逐项实测） |
+
+`src/models.mjs` 的 `officeAceModelCapabilitiesOf` 按 raw id 查 `FALLBACK_MODELS`，live/static 共用。
+`src/chat.mjs` 的 `stripPrefix` 把请求体 `reasoning_effort` / `reasoningEffort` / `reasoning.effort` 与
+`X-Magpie-Effort` / `X-Magpie-Reasoning-Effort` 头统一成顶层 `reasoning_effort`；已知无档位模型清掉该字段；
+未知模型原样透传。官方规格未在 OfficeAce 网关逐个请求验证，错误或拒绝按现有脱敏链路返回。
+
+CodeArts 全部非 `-vl` 模型按纯文本声明（`attachment:false`、`modalities.input:["text"]`）；实测非视觉模型带图返回
+`InferHub.001001020.406 "The request model is not multimodal"`，`-vl` 不列出。思考档在登录后由
+`POST {SNAP_HOST}/v1/model/thinking-variants`（`Agent-Type: PromptCenter`、`X-Language: zh-cn`，签名请求体
+`{"model_names":[...]}`）返回的 `variants.<id>.strengths` 动态读取；只保留宿主词表内档位写入 `capabilities.efforts`
+与 `variants`；接口失败或空列表不伪造档位。第三方公开记录（2026-11-25）显示不同账号返回集合不同（有的只给
+`GLM-5.2` 的 `high`/`max`，有的给 `deepseek-v4.1-flash*` / `glm-5.3*` / `kimi-k3*` 的 `low`/`high`/`max`），所以不写死。
+`glm-5.3` 系列插件固定 `thinking:{type:"disabled"}`（避免工具调用空转），不暴露档位，并在 `prepareChatBody` 清掉
+`reasoning_effort`。CodeArts loader 同样把 `X-Magpie-Effort` 归一为 `reasoning_effort`；上游 400 点名该字段时去掉后
+重试一次。静态目录（未登录）只声明 `reasoning` 布尔值，不写 `variants`。
+
+上下文与 tag 规则（与 magpie 前端 `app.js` 对齐）：
+
+- 真实上下文 >= 1,000,000：`limit.context = 1,000,000`，前端 `ctxShort` 显示 `1M`（不写
+  1,048,576，否则会显示成 `1.0M`）；不保留上下文 tag。
+- 0 < 真实上下文 < 1,000,000：保留真实 `limit.context`，写模型 tag
+  `Math.round(context/1000)+"K"`（如 `203K`、`259K`）；前端只给 >= 1e6 画上下文徽章，
+  这里用 tag 补显示。
+- 已有其它 tag：合并为 `203K · 原tag`（或紧凑 `203K·原tag`），总长 <= 16 字；放不下才截断
+  原 tag 并保留上下文 K 值。CodeArts `modelOf` 会合并 live 与 base 两边的 tag 并去掉其中的
+  上下文 K/M 标记，不会用 live tag 覆盖 base tag。
+- 没有真实上下文：不写 `limit.context`，不猜；旧的上下文 tag 在重算时移除。
 
 ### 实测调不通的注册表占位 id
 
@@ -195,7 +253,7 @@ UA 一律在签名算完之后 `set` 进去 —— 这样 `SignedHeaders` 与线
 
 | id | 注册表 | 计费清单 | chat 实测 |
 |---|---|---|---|
-| `deepseek-v4.1-flash-1017` | ✅ | ❌ | **404 `ModelArts.81009 Invalid model`** |
+| `deepseek-v4.1-flash-1017` | ✅ | ❌ | **404 `ModelArts.81009 Invalid model`**（上游 raw id） |
 | `deepseek-v4.1-flash-bnt` | ✅ | ❌ | **404 同上** |
 | `deepseek-v4-pro` | ✅ | ❌ | **404 同上** |
 | `deepseek-v4.1-flash-0930` | ✅ | ❌ | 200，但回显 `model="deepseek-v4.1-flash"`（别名）|
@@ -216,13 +274,18 @@ Basic 凭据回 `400 ModelArts.81002`。
 > 实测复现：`liveModels(rows, base, new Map())` → 26 条，其中 4 条调不通。
 
 ⇒ 语义约定：返回**非空**表 = 拿到了权威清单；返回**空**表 = 从来没拿到过。
-失败也不清空缓存，且重置计时（20 分钟内不重复打失败的上游）。
+失败也不清空该账号的缓存，且重置计时（20 分钟内不重复打失败的上游）。
+
+缓存按账号分区：key 由账号身份（`accountId` / `refreshToken` / `modelAppKey`）与推理域组成。
+A 账号的计费清单、`keepStale` 旧表都不会被 B 账号复用；失败且没有旧表时返回空表，
+由调用方回退当前账号原目录（仍剔除已知必 404 的 id）。
 
 其它实测形状：
 
 - 上游 `model_name` 带**尾部换行**（`"kimi-k3\n"`），必须 `trim`
 - 响应是 snake_case（`model_name` / `cost_coefficient`），兼容 camelCase
-- `x1` 不标（全默认倍率没有信息量），只标非 1 的
+- 倍率写进 `model.rate`，不再拼进显示名；静态无倍率时不猜倍率
+- 无倍率表 / 零交集：回退当前账号原目录（`liveModels(rows, base, null)`），不退回静态表
 
 ### 聊天参数：/api/v1 的生成前三族校验（2026-11-13 实测）
 
@@ -298,7 +361,7 @@ Basic 凭据回 `400 ModelArts.81002`。
 上游当前会发 `object: "chat.completion"` 的 chunk，`choices[].text` 每次都是**截至目前的全文**，
 而不是本块新增内容。直接拼接会重复全文；旧代码只读 `delta`，会把正常回答折成 `content:""`。
 因此 `completionFromChunks` 对每个 choice 只取相对上一快照的新增后缀，非前缀时整体替换；
-流式转发则由 `snapshotToDeltaStream` 改成标准 `delta.content` 增量。已有 `delta` 的旧形状逐字节透传。
+流式转发则由 `snapshotToDeltaStream` 改成标准 `delta.content` 增量。已有 `delta` 的旧形状保留内容字段；`model` 统一回显为请求公开 id（缺失时按 choices 事件补齐）。
 这里只接入 PR #35 的快照部分，**不采用**其旧版 `normalizeMessages` / tool 结果改 user 的改动。
 
 ---
@@ -453,4 +516,74 @@ m quota
 - **不猜试用桶的到期时间**：`.trial` 不带到期字段就不显示到期。
 - **不列选不了的模型**：见上「26 / 9 / 7」。
 - **不做 OfficeAce 邀请**：OfficeAce 订阅面没有邀请路由，不伪造开关或端点。CodeArts 的
-  `INVITE_USER` / generate / confirm-by-code 已实现并有离线协议与接线测试，见上「CodeArts 自动邀请」。
+  `INVITE_USER` / generate / confirm-by-code 已实现并有离线协议与接线测试，见上「CodeArts 自动邀请」；
+  第三轮起默认关闭，需插件选项 `invite: true` 才自动取码 / 确认。
+
+---
+
+## 第三轮本地加固（2026-12-17）
+
+### 并发与节流配置（核对结果）
+
+| 配置 | 默认 | 边界 / 说明 |
+|---|---|---|
+| `maxInflight`（CodeArts） | 3 | 只能下调，`Math.min(x, 3)`；供应商单账号最多 3 个并发会话 |
+| `retryBudgetMs` / `retryDelays` | 150000 / [2,4,6,8,10]s 末项循环 | `TM.00001041` 会话上限时按 budget 重试，超预算转 429 |
+| `queueBudgetMs` | 300000 | 网关排队（429 `queue-status: queued`）等待上限，超时离开队列转 429 |
+| `firstByteTimeoutMs` | 60000 | 聊天等待响应头/首包的上限；超时 504 `first_byte_timeout` |
+| `idleTimeoutMs` | 120000 | 响应体相邻 chunk 空闲超时上限；输出前 504 `stream_idle_timeout`，输出后流以 TimeoutError 结束，不重试 |
+| `modelsCacheTtlMs` | 300000 | 账号模型目录 TTL；0 表示每次都问上游 |
+| 429 冷却 | 按 `Retry-After`，无则 30000ms | 封顶 1800000ms（30 分钟）；冷却期内 429 `account_cooldown`，不发上游 |
+| `options.invite` | `false` | CodeArts 自动邀请默认关闭，显式开启才取码/确认 |
+| `options.autoUpdate` | `false` | OfficeAce 自动更新默认关闭，显式开启才排期 |
+| `options.autoTrialClaim` | `false` | 自动领 0 元 trial 订单默认关闭，显式开启才尝试 |
+| `options.autoRenew` / `auth.options.auto_renew` | `false` | OfficeAce 自动续费保活默认关闭；Magpie 供应商设置页开关「自动续费保活」（键 `auto_renew`，开启前确认）或 `options.autoRenew=true` / `MAGPIE_OFFICEACE_AUTO_RENEW=1` 开启；开启后用华为云 BSS 官方接口给使用中的 OfficeAce 主资源设置自动续费（只开不关，不立即扣款），`MAGPIE_OFFICEACE_NO_AUTO_RENEW=1` 强制关闭；支持 `autoRenewTimes` / `autoRenewPeriodType` / `autoRenewCheckTtlMs` |
+
+### 自动续费保活（默认关闭）
+
+- Magpie 供应商设置页的开关由 `auth.options` 声明：键 `auto_renew`（宿主只允许小写字母、数字、`_`、`-`，最长 40 字符）、`default: false`、`placement: "top"`、`confirm`/`confirms` 说明会自动扣款续费。运行时每次检查都调用 `magpie.option("officeace", "auto_renew")`，切换后不用重启宿主；`autoRenewEnabled(options, env, switchOn)` 在界面开关、`options.autoRenew===true`、环境变量三者任一为真时开启，`MAGPIE_OFFICEACE_NO_AUTO_RENEW=1` 永远优先关闭。
+- 华为云官方文档《续订包年/包月资源》/《设置包年/包月资源自动续费》要求账号 AK/SK 或 Token 且具备 `billing:subscription:renew` 权限。真机只读实测：OfficeAce 登录后的 STS 三元组可直接调用 `POST https://bss.myhuaweicloud.com/v2/orders/suscriptions/resources/query`（路径原文拼写就是 `suscriptions`），返回 `data[]` 含 `resource_id`、`service_type_code`、`resource_spec_code`、`status`（2 使用中）、`expire_policy`（0 到期进入宽限期、3 到期自动续费）、`expire_time`。
+- `src/auto-renew.mjs` 只认 `hws.service.type.agentarts` 且 `resource_spec_code` 含 `officeace` 的主资源；当 `expire_policy !== 3` 且 `status === 2` 时调用 `POST /v2/orders/subscriptions/resources/autorenew/{resource_id}`（body 含 `auto_renew_times`，默认 0 不限次数；`period_type` 默认不传，沿用资源最后一个订单的订购周期）。接口成功返回 204；随后再读一次列表确认 `expire_policy=3`。
+- 只设置自动续费开关，不发起单次续费订单或支付；不会取消已有自动续费；过期/冻结/没有资源/未开启选项时不发写请求；6 小时 TTL 缓存，失败 15 分钟后再试；日志只记状态与脱敏摘要。
+- 写接口未在真实账号执行；BSS 只读列表与错误脱敏已在本机实测，写路径、开关声明与运行时读取由 `tests/auto-renew.test.mjs`（15 条）离线 mock 覆盖。
+
+### SSE 回显、reasoning 与超时
+
+- `echoedModelOf(upstreamModel, requestedModel)`：成功响应里的任何上游 model（未知值、大小写不同、
+  日期别名如 `deepseek-v4-flash` vs `deepseek-v4-flash-0731`）一律改写为请求的公开模型 id，
+  不泄漏 raw id；只有上游/请求值缺失时返回 `null`。流式每个事件、折叠 JSON 与
+  `completionFromChunks` 共用该规则；流式事件缺 `model` 时，带 `choices` 的事件也补请求 id。
+- OfficeAce `chatFetch` 在 `stripPrefix` 之前捕获请求的公开模型 id；`stripPrefix` 把公开 id / 旧别名 / 带前缀值映射回上游 raw id；`echoModelTargetOf` 把旧别名与 raw id 归一到请求的公开 id（`officeace/deepseek-v4.1-flash` 与 raw `deepseek-v4.1-flash` 都回显 `officeace/deepseek-v4.1-flash-1017`）。成功 JSON 与 SSE（逐事件、
+  跨 chunk、多行 data、CRLF）统一改写为公开 id，并删除旧的 `content-length` / `content-encoding`；
+  错误响应保持原样。
+- `normalizeSseStream`：逐行跨 chunk 解析，未改动事件逐字节保留 LF/CRLF/空行；多行 `data:` 按 SSE 规范用 `\n`
+  拼接后解析并重发单行；改写 model 或折叠多行 data 时只重写 data 行，同块的 `event:` / `id:` / `retry:` / 注释行按原顺序与行尾保留；`[DONE]` 完整后立即取消上游 reader，不再读取后续事件；上游 EOF 未发 `[DONE]` 且有数据时补齐。
+- `doubleWriteReasoning`：非空 `reasoning_content` 与 `reasoning` 同时写；折叠 message 同样双写。
+- `parseSseEvents` 同步支持多行 `data:`。
+- 首包用 `fetchWithFirstByteTimeout`（Promise.race + AbortController，调用方 abort 仍为 AbortError），响应体用
+  `withIdleTimeoutResponse` 包一层空闲超时计时。重试只发生在响应交给调用方之前（`handedOver` 之后不再重试）。
+
+### 错误、Retry-After 与脱敏
+
+- `Retry-After`：`retryAfterMsOf` 支持 delta-seconds 与 HTTP-date；非队列 429 原样保留正文，响应头带
+  `retry-after`（统一秒数）、`x-magpie-error-category: rate_limited` 与 percent-encode 的 `x-magpie-error-hint`，
+  并按账号记冷却。OfficeAce `chatFetch` 默认冷却 60 秒；10 分钟内连续 429 按次数翻倍（60/120/240/…，上限 30 分钟），
+  冷却表只由时间过期，并发的成功响应不会删除刚写入的冷却；提示写明等待秒数与「可先切换到其他模型」。
+- 402 / 403（风控 / 内容过滤 / 权限）/ 404 / 5xx / Timeout / Abort：`hintForFailure` 给分类与中文 hint；
+  403/404/5xx 保持上游正文原样（403 仍带 `X-Magpie-Sign-In: expired`），hint 走响应头；402/超时/冷却为构造的 JSON 错误。
+- captcha / 验证码 / 人机验证 / 滑块命中时优先归 `captcha_required`，hint 明写「不代为识别或绕过」。
+- `src/redact.mjs` 的 `redactText` / `redactSummary` / `redactHeaders` 应用到 `errorResponse`、`rebuildResponse`、
+  `describeHttpFailure`、`snapRequest`、OfficeAce `chatFetch`/`api.mjs`/`login.mjs` 错误文案与 `index.mjs` 日志。
+
+### 目录缓存 last-good
+
+- `accountState` 增加 `modelsCache`、`modelsLastGood`、`modelsFlight`。
+- TTL 内直接返回缓存；并发调用共享同一个 `modelsFlight` promise（single-flight）；拉取成功才写缓存与 last-good；
+  失败或空列表不写缓存、不覆盖 last-good，有 last-good 时返回旧目录，否则退回静态表。
+
+### 安全默认与凭据处理
+
+- 自动更新、自动领 trial、CodeArts 自动邀请默认关闭（见上表）；签到只实现 `auth.checkin`，调度由宿主负责；
+  遇到验证码/滑块如实上报不代解。
+- 插件不提供账号/凭据导出；凭据只存在 magpie 的 `plugin-auth.json`，`authFile` 只读；邀请缓存、签到台账与
+  doctor 输出不含凭据。删除账号不影响华为云侧数据。

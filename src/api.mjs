@@ -28,35 +28,66 @@ import {
 } from "./constants.mjs"
 
 import { basicAuthorization, signHuaweiRequest, signV11Request } from "./crypto.mjs"
+import { redactSummary } from "./redact.mjs"
+import { officeAceDisplayName, publicModelIdOf } from "./models.mjs"
+import { PUBLIC_MODEL_IDS } from "./constants.mjs"
+import { fieldValueOf, isExplicitlyDisabledModel } from "./model-limits.mjs"
 
 // ── 倍率 ──────────────────────────────────────────────────────────
 
-/** 模块级缓存（20 分钟），与目录同源以保证「显示的倍率 = 实际计费」*/
-let ratesCache = { at: 0, map: new Map() }
+/**
+ * 倍率缓存按账号分区（20 分钟），与目录同源以保证「显示的倍率 = 实际计费」。
+ *
+ * ⚠ 旧实现是模块级单份 Map：A 账号拿到的计费清单会在 20 分钟内被 B 账号复用，
+ *   keepStale 也会把 A 的旧表给 B。现在 key 由账号身份（accountId / refreshToken /
+ *   modelAppKey / 推理域）组成；失败只回该账号自己的旧表，没有旧表就回空表。
+ */
+const ratesCaches = new Map()
+
+function ratesCacheKey(cred) {
+  const identity =
+    cred?.accountId ||
+    cred?.refreshToken ||
+    cred?.refresh_token ||
+    cred?.modelAppKey ||
+    cred?.model_app_key ||
+    cred?.access ||
+    cred?.access_key_id ||
+    ""
+  return `${identity}\n${cred?.maasBaseUrl ?? cred?.maas_base_url ?? ""}`
+}
+
+/** 测试用：清空倍率缓存（不导出到插件入口）。 */
+export function clearTokenRatesCache() {
+  ratesCaches.clear()
+}
 
 /**
  * 拉模型消耗倍率：`GET /v1/model-token-rates`。
  *
  * 响应是 snake_case（`model_name` / `cost_coefficient`），兼容 camelCase。
  *
- * ⚠ **失败时返回上一份成功缓存，而不是空表**（真实缺陷，2026-10-26）：
+ * ⚠ **失败时返回该账号上一份成功缓存，而不是空表**（真实缺陷，2026-10-26）：
  *   空表在下游会被当成「没有任何模型有倍率」⇒ `liveModels` 的 rates 白名单失效
  *   ⇒ 注册表 26 条（含 1017 / bnt / v4-pro 三个必 404 的占位 id）全部吐给用户。
  *   实测复现：`liveModels(rows, base, new Map())` → 26 条，其中 4 条调不通。
  *
  *   ⇒ 语义约定：返回**非空**表 = 拿到了权威清单；返回**空**表 = 从来没拿到过。
- *     调用方据此决定是「按白名单过滤」还是「退到静态表」。
- *   失败也不清空缓存，且重置计时（20 分钟内不重复打失败的上游）。
+ *     调用方据此决定是「按白名单过滤」还是「退到原目录」。
+ *   失败也不清空该账号的缓存，且重置计时（20 分钟内不重复打失败的上游）。
  */
 export async function fetchTokenRates(cred) {
-  if (Date.now() - ratesCache.at < TOKEN_RATES_TTL_MS && ratesCache.map.size > 0) {
-    return ratesCache.map
+  const cacheKey = ratesCacheKey(cred)
+  const cached = ratesCaches.get(cacheKey)
+  if (cached && Date.now() - cached.at < TOKEN_RATES_TTL_MS && cached.map.size > 0) {
+    return cached.map
   }
 
-  /** 失败路径：保留旧缓存，重置计时，不返回空表覆盖真相。 */
+  /** 失败路径：只保留该账号自己的旧缓存，重置计时，绝不借用别的账号。 */
   const keepStale = () => {
-    ratesCache = { at: Date.now(), map: ratesCache.map }
-    return ratesCache.map
+    if (!cached) return new Map()
+    cached.at = Date.now()
+    return cached.map
   }
 
   let r
@@ -99,19 +130,28 @@ export async function fetchTokenRates(cred) {
   // 解析出来一条都没有 = 上游换了形状（不是「确实没有模型」）⇒ 同样保留旧缓存
   if (map.size === 0) return keepStale()
 
-  ratesCache = { at: Date.now(), map }
+  ratesCaches.set(cacheKey, { at: Date.now(), map })
   return map
 }
 
 // ── 模型目录 ──────────────────────────────────────────────────────
 
+function positiveNumber(...values) {
+  for (const value of values) {
+    const n = Number(value)
+    if (Number.isFinite(n) && n > 0) return n
+  }
+  return undefined
+}
+
 /**
  * 拉模型目录：`GET {maas}/v2/models`。
  *
- * ⚠ 返回的是**平台目录**，不保证该账号已订阅；且**没有能力元数据**（只有 id），
- *   故上下文窗口统一按保守值，工具调用按实测声明。
+ * ⚠ 返回的是**平台目录**，不保证该账号已订阅；上游通常只有 id/name。
+ *   若目录条目带了真实 context_length / max_input_tokens / max_tokens，
+ *   原样带给下游；没有就不写，不再用猜测的 1M/128K 兜底。
  */
-export async function fetchCatalog(cred) {
+export async function fetchCatalogDetailed(cred) {
   const r = await fetch(`${maasBase(cred)}${MODELS_PATH}`, {
     headers: { Accept: "application/json", Authorization: basicAuthorization(cred), "User-Agent": UA },
     signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
@@ -120,7 +160,7 @@ export async function fetchCatalog(cred) {
     // ⚠ 保留响应正文里的条目代码：401 不等于登录失效。`APIG.1009` 是模型网关说
     //   「AppKey or AppSecret is invalid」，登录（STS）本身可能是好的，见 issue #59。
     const detail = await r.text().catch(() => "")
-    throw Object.assign(new Error(`OfficeAce 目录读取失败：HTTP ${r.status}${detail.trim() === "" ? "" : `：${detail.trim().slice(0, 200)}`}`), {
+    throw Object.assign(new Error(`OfficeAce 目录读取失败：HTTP ${r.status}${detail.trim() === "" ? "" : `：${redactSummary(detail.trim(), 200)}`}`), {
       status: r.status,
       body: detail,
       kind: /APIG\.1009/.test(detail) ? "bad-app-key" : "",
@@ -133,20 +173,66 @@ export async function fetchCatalog(cred) {
   // 倍率表失败不阻断目录
   const rates = await fetchTokenRates(cred).catch(() => new Map())
 
+  // 先收集显式禁用/不可用的 id：即使目录过滤为空，回退静态表也要剔除它们。
+  const disabled = new Set()
+  for (const row of rows) {
+    if (!row || typeof row !== "object") continue
+    const rawId = fieldValueOf(row, "id") ?? row?.id
+    const id = (typeof rawId === "string" ? rawId : "").trim()
+    if (id.length === 0) continue
+    if (isExplicitlyDisabledModel(row)) disabled.add(id)
+  }
+
   const out = []
   for (const row of rows) {
-    const id = (typeof row === "string" ? row : typeof row?.id === "string" ? row.id : "").trim()
+    const rawId = typeof row === "string" ? row : (fieldValueOf(row, "id") ?? row?.id)
+    const id = (typeof rawId === "string" ? rawId : "").trim()
     if (id.length === 0) continue
-    const rawName = typeof row?.name === "string" ? row.name.trim() : ""
-    const baseName = rawName.length > 0 ? rawName : id
-    const rate = rates.get(id)
+    if (disabled.has(id)) continue
+    if (row && typeof row === "object" && isExplicitlyDisabledModel(row)) continue
+    const rawNameValue = fieldValueOf(row, "name")
+    const rawName = typeof rawNameValue === "string" ? rawNameValue.trim() : ""
+    const publicId = publicModelIdOf(id)
+    const baseName = PUBLIC_MODEL_IDS[id]?.name ?? officeAceDisplayName(publicId, rawName)
+    const rate =
+      rates.get(id) ??
+      positiveNumber(
+        fieldValueOf(row, "cost_coefficient", "costCoefficient"),
+        fieldValueOf(row, "rate"),
+        row?.cost_coefficient,
+        row?.costCoefficient,
+        row?.rate,
+      )
+    const nestedLimit = fieldValueOf(row, "limit")
+    const context = positiveNumber(
+      fieldValueOf(row, "context_length"),
+      fieldValueOf(row, "max_input_tokens"),
+      fieldValueOf(row, "max_context_length"),
+      fieldValueOf(row, "context"),
+      fieldValueOf(nestedLimit, "context"),
+    )
+    const output = positiveNumber(
+      fieldValueOf(row, "max_tokens"),
+      fieldValueOf(row, "max_output_tokens"),
+      fieldValueOf(row, "output"),
+      fieldValueOf(nestedLimit, "output"),
+    )
+    const rawTag = fieldValueOf(row, "tag")
     out.push({
       id,
-      // ⚠ x1 不标（全默认倍率没有信息量）；只标非 1 的
-      name: rate !== undefined && rate !== 1 ? `${baseName} · x${rate}` : baseName,
+      ...(publicId !== id ? { publicId } : {}),
+      name: baseName,
+      ...(rate !== undefined ? { rate } : {}),
+      ...(context !== undefined ? { context } : {}),
+      ...(output !== undefined ? { output } : {}),
+      ...(typeof rawTag === "string" && rawTag.trim() ? { tag: rawTag.trim() } : {}),
     })
   }
-  return out
+  return { rows: out, disabled }
+}
+
+export async function fetchCatalog(cred) {
+  return (await fetchCatalogDetailed(cred)).rows
 }
 
 // ── 额度 ──────────────────────────────────────────────────────────
@@ -164,7 +250,7 @@ export async function fetchCatalog(cred) {
 export async function fetchUsage(cred) {
   const r = await signV11Request(`${SUBSCRIPTION_BASE}${SUBSCRIPTION_PATH}`, cred, "GET")
   if (!r.ok) {
-    const detail = r.text.trim().slice(0, 200)
+    const detail = redactSummary(r.text.trim(), 200)
     throw new Error(`订阅查询失败：HTTP ${r.status}${detail === "" ? "" : `：${detail}`}`)
   }
 
@@ -301,7 +387,7 @@ export async function fetchUsage(cred) {
 /** 读原始订阅响应（`GET /v1/subscription`），给 trial 判定用。 */
 export async function readSubscription(cred) {
   const r = await signV11Request(`${SUBSCRIPTION_BASE}${SUBSCRIPTION_PATH}`, cred, "GET")
-  if (!r.ok) throw new Error(`订阅查询失败：HTTP ${r.status}${r.text ? `：${r.text.trim().slice(0, 200)}` : ""}`)
+  if (!r.ok) throw new Error(`订阅查询失败：HTTP ${r.status}${r.text ? `：${redactSummary(r.text.trim(), 200)}` : ""}`)
   try {
     return JSON.parse(r.text)
   } catch {
@@ -423,10 +509,10 @@ export async function claimTrialPackage(cred, opts = {}) {
     const signed = signHuaweiRequest("POST", url, headers, body, cred.access, cred.secret)
     r = await fetcher(url, { method: "POST", headers: signed, body, signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) })
   } catch (e) {
-    return { ok: false, status: 0, detail: String(e?.message ?? e).slice(0, 200) }
+    return { ok: false, status: 0, detail: redactSummary(e?.message ?? e, 200) }
   }
   const text = await r.text().catch(() => "")
-  if (!r.ok) return { ok: false, status: r.status, detail: text.trim().slice(0, 300) }
+  if (!r.ok) return { ok: false, status: r.status, detail: redactSummary(text.trim(), 300) }
   let j = null
   try {
     j = JSON.parse(text)
@@ -461,7 +547,7 @@ export async function checkin(cred) {
   const r = await signV11Request(`${SUBSCRIPTION_BASE}${BONUS_CLAIM_PATH}`, cred, "POST")
 
   if (!r.ok || r.status < 200 || r.status >= 300) {
-    const detail = r.text.trim().slice(0, 200)
+    const detail = redactSummary(r.text.trim(), 200)
     return {
       outcome: "failed",
       message: `HTTP ${r.status === 0 ? "（未发出/无响应）" : r.status}${detail === "" ? "" : `：${detail}`}`,

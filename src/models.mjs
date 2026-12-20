@@ -11,52 +11,156 @@
 //
 // ═══════════════════════════════════════════════════════════════════
 
-import { FALLBACK_MODELS, OFFICIAL_MAAS_BASE } from "./constants.mjs"
+import { API_MODEL_IDS, FALLBACK_MODELS, OFFICIAL_MAAS_BASE, PUBLIC_MODEL_IDS } from "./constants.mjs"
+import {
+  ensureNameIncludesId,
+  fieldValueOf,
+  isExplicitlyDisabledModel,
+  modelLimits,
+  reasoningLevelsOf,
+  variantsOfEfforts,
+} from "./model-limits.mjs"
 
 /** npm 包 → 决定 API 形状 */
 export const NPM = "@ai-sdk/openai-compatible"
 
+/** 去掉 `officeace/` 前缀与首尾空白；空值返回空串。 */
+export function stripOfficeAceModelPrefix(value) {
+  const raw = String(value ?? "").trim()
+  return raw.startsWith("officeace/") ? raw.slice("officeace/".length) : raw
+}
+
+/** 上游 raw id（或公开 id、旧别名）→ 公开模型 id；未知 id 原样返回。 */
+export function publicModelIdOf(value) {
+  const raw = stripOfficeAceModelPrefix(value)
+  if (!raw) return ""
+  const lower = raw.toLowerCase()
+  for (const [rawId, info] of Object.entries(PUBLIC_MODEL_IDS)) {
+    if (lower === rawId.toLowerCase() || lower === String(info.id).toLowerCase()) return info.id
+  }
+  return raw
+}
+
+/** 公开 id / 旧别名 / 带前缀值 → 发往上游的 raw id；未知 id 原样返回。 */
+export function apiModelIdOf(value) {
+  const raw = stripOfficeAceModelPrefix(value)
+  if (!raw) return ""
+  if (API_MODEL_IDS[raw]) return API_MODEL_IDS[raw]
+  const lower = raw.toLowerCase()
+  for (const [rawId, info] of Object.entries(PUBLIC_MODEL_IDS)) {
+    if (lower === rawId.toLowerCase() || lower === String(info.id).toLowerCase()) return rawId
+  }
+  for (const [publicId, rawId] of Object.entries(API_MODEL_IDS)) {
+    if (lower === publicId.toLowerCase()) return rawId
+  }
+  return raw
+}
+
+/**
+ * 已知模型的能力声明（按 raw id 查表）。未知模型保持旧行为：纯文本、支持推理链、
+ * 不声明任何思考档位；不要为未知模型猜档位。
+ */
+export function officeAceModelCapabilitiesOf(value) {
+  const raw = apiModelIdOf(value)
+  const bare = stripOfficeAceModelPrefix(value)
+  const known = FALLBACK_MODELS[raw] ?? FALLBACK_MODELS[bare]
+  return {
+    known: Boolean(known),
+    image: known?.image === true,
+    reasoning: known?.reasoning !== false,
+    efforts: reasoningLevelsOf(known?.efforts ?? []),
+  }
+}
+
 /**
  * 构造一个 magpie model 条目。
  *
- * 契约要求：id / name / api:{id,url,npm} / limit / capabilities / cost
+ * 契约要求：id / name / api:{id,url,npm} / capabilities / cost；
+ * limit 与 tag 只在有真实值时才写（上下文没有来源就不猜 1M，输出同理）。
+ * `id` 是公开模型 id，`apiId` 是上游 raw id；公开 id 与 raw id 解耦，
+ * 显示名始终按公开 id 校验字母数字。
  */
-export function modelEntry({ id, name, baseUrl = OFFICIAL_MAAS_BASE, context = 1_000_000, output = 128_000 }) {
-  return {
-    id,
-    name,
-    api: { id, url: `${baseUrl}/v2`, npm: NPM },
+export function modelEntry({
+  id,
+  apiId,
+  name,
+  baseUrl = OFFICIAL_MAAS_BASE,
+  context,
+  output,
+  tag,
+  rate,
+  free,
+  image = false,
+  reasoning = true,
+  efforts = [],
+}) {
+  const publicId = publicModelIdOf(id)
+  const upstreamId = apiId ? stripOfficeAceModelPrefix(apiId) : apiModelIdOf(publicId)
+  const { limit, tag: finalTag } = modelLimits({ context, output, tag })
+  const vision = image === true
+  const thinking = reasoning !== false
+  const levels = reasoningLevelsOf(efforts)
+  const variants = variantsOfEfforts(levels)
+  const entry = {
+    id: publicId,
+    name: ensureNameIncludesId(name ?? publicId, publicId),
+    api: { id: upstreamId, url: `${baseUrl}/v2`, npm: NPM },
     status: "active",
     headers: {},
     options: {},
     cost: { input: 0, output: 0, cache: { read: 0, write: 0 } },
-    limit: { context, output },
+    tool_call: true,
+    toolcall: true,
+    attachment: vision,
+    reasoning: thinking,
+    modalities: { input: vision ? ["text", "image"] : ["text"], output: ["text"] },
     capabilities: {
       temperature: true,
       // 实测上游支持推理链
-      reasoning: true,
-      attachment: false,
+      reasoning: thinking,
+      attachment: vision,
       toolcall: true,
-      input: { text: true, image: false, audio: false, video: false, pdf: false },
+      efforts: levels,
+      input: { text: true, image: vision, audio: false, video: false, pdf: false },
       output: { text: true, image: false, audio: false, video: false, pdf: false },
       interleaved: false,
     },
     release_date: "",
-    variants: {},
   }
+  if (variants) entry.variants = variants
+  if (limit) entry.limit = limit
+  if (finalTag) entry.tag = finalTag
+  if (Number.isFinite(Number(rate)) && Number(rate) > 0) entry.rate = Number(rate)
+  if (free === true) entry.free = true
+  return entry
+}
+
+/**
+ * OfficeAce 的显示名：把上游的「盘古」补成含 Pangu，并保证包含公开 id 的字母数字。
+ * 前端 rawId 规则会在名字不含 id 字母数字时把 raw id 贴在名字旁。
+ */
+export function officeAceDisplayName(id, rawName) {
+  let name = typeof rawName === "string" && rawName.trim() ? rawName.trim() : String(id ?? "")
+  if (/盘古/.test(name) && !/pangu/i.test(name)) name = name.replace(/盘古\s*/g, "Pangu ")
+  return ensureNameIncludesId(name, id)
 }
 
 /** 未登录时的静态表（config 钩子用）*/
 export function staticModels(baseUrl = OFFICIAL_MAAS_BASE) {
   const out = {}
-  for (const [id, def] of Object.entries(FALLBACK_MODELS)) {
-    out[id] = modelEntry({
-      id,
-      name: def.name,
+  for (const [rawId, def] of Object.entries(FALLBACK_MODELS)) {
+    const publicId = publicModelIdOf(rawId)
+    const entry = modelEntry({
+      id: publicId,
+      apiId: rawId,
+      name: PUBLIC_MODEL_IDS[rawId]?.name ?? def.name,
       baseUrl,
-      context: def.limit.context,
-      output: def.limit.output,
+      context: def.context,
+      image: def.image === true,
+      reasoning: def.reasoning !== false,
+      efforts: def.efforts ?? [],
     })
+    out[entry.id] = entry
   }
   return out
 }
@@ -88,17 +192,29 @@ export const UNAVAILABLE_IDS = new Set([
   "deepseek-v4-pro",
 ])
 
+function positiveNumber(...values) {
+  for (const value of values) {
+    const n = Number(value)
+    if (Number.isFinite(n) && n > 0) return n
+  }
+  return undefined
+}
+
 /**
  * 把服务端拉回的目录转成 magpie 的形状。
  *
- * ⚠ 保留静态表里的配置（上下文窗口等），只更新 id/name ——
- *   上游的目录只有 id 和 name，**没有能力元数据**。
+ * 上游目录通常只有 id/name；若账号目录额外带了真实 context_length /
+ * max_input_tokens / max_tokens，就以目录为准；否则用 FALLBACK_MODELS 里已知模型
+ * 的公开上下文规格补全，再由 modelLimits 归一。未知模型不写 limit 与 tag。
+ * 显式禁用/隐藏/不可用的条目永不列出（布尔字段大小写与字符串布尔都兼容）。
  */
 export function liveModels(rows, baseUrl, rates) {
   const out = {}
   for (const row of rows) {
-    const id = typeof row === "string" ? row : row?.id
+    const rawId = typeof row === "string" ? row : (fieldValueOf(row, "id") ?? row?.id)
+    const id = typeof rawId === "string" ? rawId.trim() : rawId
     if (typeof id !== "string" || id.length === 0) continue
+    if (isExplicitlyDisabledModel(row)) continue
 
     // ⚠ 只留有倍率的模型 —— 这是 OfficeAce 桌面端自己的做法
     //
@@ -116,15 +232,50 @@ export function liveModels(rows, baseUrl, rates) {
     if (UNAVAILABLE_IDS.has(id)) continue
     if (rates && rates.size > 0 && !rates.has(id)) continue
 
-    const name = typeof row?.name === "string" && row.name.length > 0 ? row.name : id
-    const known = FALLBACK_MODELS[id]
-    out[id] = modelEntry({
-      id,
-      name,
+    const publicId = publicModelIdOf(id)
+    if (out[publicId]) continue
+    const rawNameValue = fieldValueOf(row, "name")
+    const rawName = typeof rawNameValue === "string" && rawNameValue.length > 0 ? rawNameValue : id
+    const mapped = PUBLIC_MODEL_IDS[id]
+    const name = mapped ? mapped.name : officeAceDisplayName(publicId, rawName)
+    const known = FALLBACK_MODELS[id] ?? FALLBACK_MODELS[publicId]
+    const rate =
+      rates?.get?.(id) ??
+      fieldValueOf(row, "rate", "cost_coefficient", "costCoefficient") ??
+      row?.rate ??
+      row?.cost_coefficient ??
+      row?.costCoefficient
+    const nestedLimit = fieldValueOf(row, "limit")
+    const context =
+      positiveNumber(
+        fieldValueOf(row, "context_length", "Context_Length"),
+        fieldValueOf(row, "max_input_tokens", "Max_Input_Tokens"),
+        fieldValueOf(row, "max_context_length", "Max_Context_Length"),
+        fieldValueOf(row, "context", "Context"),
+        fieldValueOf(nestedLimit, "context", "Context"),
+      ) ?? positiveNumber(known?.context)
+    const output = positiveNumber(
+      fieldValueOf(row, "max_tokens", "Max_Tokens"),
+      fieldValueOf(row, "max_output_tokens", "Max_Output_Tokens"),
+      fieldValueOf(row, "output", "Output"),
+      fieldValueOf(nestedLimit, "output", "Output"),
+    )
+    const rawTag = fieldValueOf(row, "tag", "Tag")
+    const caps = officeAceModelCapabilitiesOf(id)
+    const entry = modelEntry({
+      id: publicId,
+      apiId: id,
+      name: name || known?.name || publicId,
       baseUrl,
-      context: known?.limit?.context ?? 1_000_000,
-      output: known?.limit?.output ?? 128_000,
+      context,
+      output,
+      tag: typeof rawTag === "string" ? rawTag : undefined,
+      rate,
+      image: caps.image,
+      reasoning: caps.reasoning,
+      efforts: caps.efforts,
     })
+    out[entry.id] = entry
   }
   return out
 }

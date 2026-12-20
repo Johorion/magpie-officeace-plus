@@ -1,3 +1,99 @@
+# CHANGELOG
+
+## 0.3.9-local.20261219-r11 — 2026-12-19 OfficeAce 限流冷却体验改造
+
+- `src/chat.mjs`：429 冷却表改为 `{ until, strikes, lastAt }`；无 `Retry-After` 时默认冷却 60 秒；10 分钟内连续收到 429 时冷却翻倍（60→120→240…，上限 30 分钟）；成功响应不再删除尚未到期的冷却，避免并发在途请求把刚写入的冷却清掉。
+- `src/chat.mjs`：429 提示改为带等待秒数的中文说明（明确「冷却期内不再发往上游」「可先切换到其他模型」），本地冷却与上游 429 共用；`chatFetch` 新增可注入 `now` 供测试假时钟使用，并导出 `clearChatCooldowns`。
+- 测试：`tests/r3-hardening.test.mjs` 新增 2 条（并发成功不清冷却；缺 Retry-After 默认 60 秒且连续 429 翻倍、提示可切换模型），全量 459 项。
+- 文档：README / docs/internals.md 同步冷却策略与未验证边界；只改插件侧，不改宿主路由配置与账号设置。证据档：仓库离线测试；安装目录同步与重载见 STATE.md。
+
+## 0.3.9-local.20261218-r10 — 2026-12-18 模型能力目录补全（输入模态 / 思考档）
+
+- `src/model-limits.mjs`：新增宿主推理档词表 `HOST_REASONING_LEVELS`、`reasoningLevelsOf()`、`variantsOfEfforts()`，过滤未知档位并生成 OpenCode `variants`。
+- `src/constants.mjs`：OfficeAce `FALLBACK_MODELS` 补 `image` / `reasoning` / `efforts`；`glm-5.3-flash`、`deepseek-v4.1-flash-1017`、`kimi-k3` 声明图片输入；`deepseek-v4.1-flash-1017` 为 `none/low/high/max`，`glm-5.3` / `glm-5.3-flash` / `kimi-k3` 为 `low/high/max`，`glm-5.2` 为 `none/high/max`，`glm-5.1` / `deepseek-v4-flash-0731` 只声明思考开、不列强度档。
+- `src/models.mjs`：新增 `officeAceModelCapabilitiesOf()`；模型条目写顶层 `tool_call`/`toolcall`/`attachment`/`reasoning`/`modalities` 与 `capabilities.{efforts,attachment,input}`；有档位才写 `variants`（无档位不再写空对象）。
+- `src/chat.mjs`：`stripPrefix` 将 `reasoning_effort` / `reasoningEffort` / `reasoning.effort` / `X-Magpie-Effort` 归一为顶层小写 `reasoning_effort`；已知无档位模型清掉该字段；未知模型原样透传。
+- `src/codearts/index.mjs`：新增 `fetchThinkingVariants()` 调用网关 `POST /v1/model/thinking-variants`，按账号动态读取档位并写入 `provider.models`；`configModel` / `modelOf` 补 `toolcall`、`reasoning`、`modalities`，`glm-5.3` 系列强制 `reasoning:false`；`prepareChatBody` 归一思考档、GLM-5.3 清理字段；loader 读取 `X-Magpie-Effort`，400 点名 `reasoning_effort` 时去掉重试一次，并新增 `_internal` 导出。
+- 测试与文档：`tests/model-rules.test.mjs` +4、`tests/codearts.test.mjs` +4（共 457 项）；`scripts/doctor.mjs` +4 → 71 项；README / docs/internals.md / NOTICE.md / STATE.md 同步官方规格来源与未实测边界。证据档：静态 + 离线 mock；OfficeAce 网关逐模型输入/档位未实测，CodeArts 动态档位接口按公开协议实现、未对真实账号重新请求。
+
+## 0.3.9-local.20261218-r9 — 2026-12-18 OfficeAce 自动续费界面开关
+
+- `index.mjs` 的 `auth.options` 新增开关 `auto_renew`（显示名「自动续费保活」，`default: false`，`placement: "top"`，带 `confirm`/`confirms` 扣款确认文案）；Magpie 供应商设置页可直接看到并切换。
+- 运行时每次 `usage()` / 每日签到检查都实时读取 `magpie.option("officeace", "auto_renew")`，切换开关不用重启宿主；`autoRenewEnabled(options, env, switchOn)` 支持界面开关、`options.autoRenew===true`、`MAGPIE_OFFICEACE_AUTO_RENEW=1` 任一开启，`MAGPIE_OFFICEACE_NO_AUTO_RENEW=1` 永远优先关闭。
+- 仅声明与接通界面开关；开启后仍只调用华为云 BSS 官方接口设置自动续费开关，不立即下单/扣款，不取消已有自动续费。默认关闭，未改动当前账号计费设置。
+- 测试：`tests/auto-renew.test.mjs` 新增 2 条（开关声明格式/默认关/确认文案/置顶；运行时读取开关关闭不发请求、打开触发 BSS），共 15 条；`scripts/doctor.mjs` 新增 2 项开关键与 kill switch 检查（67 项）。仓库测试 449 pass / 0 fail。
+
+## 0.3.9-local.20261218-r8 — 2026-12-18 OfficeAce 可选自动续费保活
+
+- 新增 `src/auto-renew.mjs`：用华为云费用中心官方 BSS 接口查询账号包年包月主资源（`POST /v2/orders/suscriptions/resources/query`），只挑 `service_type_code=hws.service.type.agentarts` 且 `resource_spec_code` 含 `officeace` 的主资源；对使用中（`status=2`）资源调用 `POST /v2/orders/subscriptions/resources/autorenew/{resource_id}` 打开自动续费（`expire_policy=3`），只设置开关、不立即下单扣款、不取消已有自动续费；不传 `period_type` 时沿用资源原订购周期。
+- 安全默认：`options.autoRenew===true` 或 `MAGPIE_OFFICEACE_AUTO_RENEW=1` 才启用；`MAGPIE_OFFICEACE_NO_AUTO_RENEW=1` 强制关闭。已开启、资源过期/冻结、没有 OfficeAce 资源、缺少凭据时不发写请求；6 小时 TTL 缓存，失败 15 分钟重试；错误脱敏且不抛异常；`usage()` 与每日 `checkin` 顺带检查。
+- 测试：新增 `tests/auto-renew.test.mjs` 13 条；`scripts/doctor.mjs` 新增 3 项默认关闭/显式开启/kill switch 断言；仓库测试 447 pass / 0 fail、doctor 65 pass / 0 fail、语法检查通过。
+- 验证档：BSS 只读资源列表在本机真实凭据上实测 200（AgentArts/OfficeAce 主资源 `status=2`、`expire_policy=0`）；`AutoRenewalResources` 写接口按官方文档实现并做离线 mock，**未在真实账号上执行写操作**。
+
+## 0.3.9-local.20261218-r7 — 2026-12-18 OfficeAce 续期 / 401 掉登录误判修复
+
+- `src/login.mjs`：新增 `isDeadRefreshToken()`；只有服务端明确 `STS5.1806` / `invalid refresh token` / `refresh code has expired` / `refresh token has been used` / `invalid_grant` 才抛 `signIn: "expired"`。网络错误、超时、5xx、`STS5.1804` DPoP proof 过期、响应异常等保留登录态，交给宿主按退避重试。
+- `index.mjs` 的 `auth.refresh`：移除 catch-all，不再把任意续期异常统一包成「需要重新登录」；永久失效只由 `refreshOnce` 明确抛出。
+- `src/chat.mjs` 的 `chatFetch`：`APIG.1009` 是模型网关 Basic AppKey/AppSecret 被拒，不触发 `renew()`（避免白耗一次性 refresh token），并在错误响应带 `x-magpie-sign-in: kept`，避免宿主把续期后的 401 标记为登录失效；普通 401 仍续期一次重试。
+- 测试：新增 6 条（`refresh-client` 3、`model-rules` 2、`maas` 1）；仓库 `node --test` 434 pass / 0 fail。
+- 背景：`STATE.md` 2026-12-18 的调查确认 12/17 掉登录是 catch-all 误判、12/18 掉登录是 `APIG.1009` 的 401 触发续期后被宿主标成掉线。
+
+## 0.3.9-local.20261218-r6 — 2026-12-18 OfficeAce DeepSeek-V4.1-Flash 版本对齐（公开 id + 映射 + 回显）
+
+- 红线五件套：`deepseek-v4.1-flash` 对齐为公开 id `deepseek-v4.1-flash-1017`（2026-12-15 模型实验室指纹判定 1017，概率 87.9%）；`api.id` 保留上游 raw id `deepseek-v4.1-flash`；旧 id `deepseek-v4.1-flash` 继续作请求别名；`staticModels` / `liveModels` / `fetchCatalogDetailed` / loader 拦截 / 回显全链路支持公开 id 与 raw id 解耦（`PUBLIC_MODEL_IDS` / `API_MODEL_IDS`、`publicModelIdOf` / `apiModelIdOf`）。
+- 转发与回显：请求体里的公开 id、旧别名、`officeace/` 前缀值都在转发前映射回 raw id；2xx JSON / SSE 的 `model` 归一为请求的公开 id（旧别名请求也回显 `officeace/deepseek-v4.1-flash-1017`）；上游 raw `deepseek-v4.1-flash-1017` 仍按 `UNAVAILABLE_IDS` 排除，不影响公开 id 同名条目。
+- 显示名：`DeepSeek V4.1 Flash 1017`（无厂商前缀，含公开 id 字母数字）；rate 仍按 raw id 从计费清单读取。
+- 测试与文档：`tests/model-rules.test.mjs` 新增公开 id / api.id / 旧别名 / 回显映射测试；`scripts/doctor.mjs` 断言公开 id 与 `api.id`；README / docs/internals.md / NOTICE.md 同步；测试 428 pass / 0 fail。
+- 验收：`node --test` 428 pass / 0 fail，`node scripts/doctor.mjs` 62 pass / 0 fail（mock / 静态档）；3426 实测与 GUI 截图待重载后补。
+
+## 0.3.9-local.20261218-r5 — 2026-12-18 OfficeAce DeepSeek-V4.1-Flash 显示名日期版本
+
+- `src/constants.mjs`：`deepseek-v4.1-flash` 的静态显示名从 `DeepSeek-V4.1-Flash` 改为 `DeepSeek-V4.1-Flash-1017`；依据 2026-12-15 模型实验室指纹判定 `deepseek-v4.1-flash-1017`（概率 87.9%）。此前宿主 `settings.json` 的 `officeace/deepseek-v4.1-flash = DeepSeek V4.1 Flash 1017` 覆盖丢失。
+- `tests/model-rules.test.mjs`：断言 `deepseek-v4.1-flash` 静态显示名带日期版本 1017。
+- 宿主设置：用 `magpie model name 'officeace/deepseek-v4.1-flash' 'DeepSeek V4.1 Flash 1017'` 恢复 `settings.json → modelNames` 覆盖。
+- 同步安装目录并重切补丁；验证：仓库与安装目录 `node --test` 426 pass / 0 fail，doctor 61 pass / 0 fail。
+
+## 0.3.9-local.20261218-r4 — 2026-12-18 OfficeAce 上下文归一
+
+- OfficeAce `FALLBACK_MODELS` 补 7 个已知模型公开上下文：`glm-5.1` 202,752（→ `203K` tag），`deepseek-v4.1-flash` / `kimi-k3` 1,048,576，其余 1,000,000；`liveModels` 在目录缺上下文时用已知规格补全，目录真实值优先；未知模型仍不写 limit/tag。
+- 经 `model-limits` 统一归一：>=1,000,000 写 1,000,000（前端显示 `1M`，不再出现 `1.0M`），<1,000,000 保留真实值并带 K tag；不猜输出上限。
+- `tests/model-rules.test.mjs` 与 `scripts/doctor.mjs` 同步断言：426 项测试、doctor 61 项通过。
+- 注：magpie 设置里 `officeace/deepseek-v4-flash-0731` 的显示名覆盖不含公开 id，前端会追加 raw id 后缀；已用 `magpie model name ... --reset` 还原为插件自带名称。
+
+## 0.3.9 — 2026-12-17 仓库文档整理
+
+不改插件代码与测试语义，只按私人仓库模板统一文档与元数据：
+
+- `README.md`：居中标题、徽章与私人仓库说明；重排为通道（codearts 为主、officeace 保留）→ 模型目录 → 登录与续期 → 额度 → 签到与插件选项 → 安装与测试 → 目录结构 → 已知限制 → 许可与来源；保留原参考源表格与既有检查关键字。
+- `NOTICE.md`：改为上游基线、本地修改清单、第三方 MIT 声明、参考源与免责声明。
+- `package.json`：仓库地址改为 `github:magpie-provider-Zey/magpie-officeace`，补 `homepage` / `author` / `bugs`，`files` 加入 `assets`；`version` 仍为 0.3.9，脚本不变。
+- 新增 `assets/icon.png`（取自原 `magpie.icon`），`.gitattributes`（LF、PNG 二进制）；`.gitignore` 补常见临时目录；CI 改为自包含的语法检查 + `node --test tests/*.test.mjs` + `npm pack --dry-run`。
+- 验收：`node --test "tests/*.test.mjs"` 401 项通过、0 失败；`node scripts/doctor.mjs` 通过；`node scripts/check-ua.mjs .` 失败 0；详见本次整理报告。
+
+## 0.3.9-local.20261217-r3 — 2026-12-17 第三轮本地加固
+
+主目标 `codearts`（华为云码道），同包 `officeace`（果办）同步补脱敏、安全默认与 chat 限流冷却，不改模型对外 id。
+
+改了什么：
+- **回显与 SSE（P0）**：`echoedModelOf` 只重写与请求等价/已知显示名的 `model` 回声为请求 id，未知或真实换模型原样透传（流式逐事件、折叠 JSON 同规则）。新增 `normalizeSseStream`：跨 chunk 逐行保留 LF/CRLF/空行，多行 `data:` 拼接后解析，`[DONE]` 完整即停读并取消上游，上游未发 `[DONE]` 时补齐。`parseSseEvents` 支持多行 data；JSON 与 SSE 双写 `reasoning_content` / `reasoning`。
+- **错误与脱敏（P1）**：新增 `src/redact.mjs`（Bearer/Basic/JWT/签名串/华为云 AK/SK/security_token/refresh_token/modelAppKey/DPoP 私钥/手机号），应用到错误文案、上游正文摘要、登录失败原因与日志。429 解析并透传 `Retry-After`（秒/HTTP 日期）并记账号冷却（上限 30 分钟，冷却期不发上游）；402/403（风控/内容过滤/权限）/404/5xx/Timeout/Abort 中文 hint（`x-magpie-error-category` / percent-encode `x-magpie-error-hint`）；captcha 如实上报不代解。
+- **请求韧性与目录（P1）**：CodeArts 模型目录加 TTL（默认 5 分钟）+ single-flight + last-good（失败不缓存、不覆盖旧目录）；SSE 首包 60 秒 / 空闲 120 秒超时（输出前 504；输出后以 TimeoutError 结束流且不自动重试）；`output handedOver` 后不再重试。OfficeAce `chatFetch` 同步 429 Retry-After、账号冷却与脱敏。
+- **安全默认（P1）**：CodeArts 自动邀请默认关闭（需 `options.invite=true`）；OfficeAce 自动更新默认关闭（需 `options.autoUpdate=true` 或 `MAGPIE_OFFICEACE_AUTO_UPDATE=1`）；自动领取个人体验版默认关闭（需 `options.autoTrialClaim=true` 或 `MAGPIE_OFFICEACE_TRIAL_CLAIM=1`）；签到仍只由 magpie 调度。README/docs 文档化账号与凭据处理（不导出凭据、`authFile` 只读、缓存/台账不含凭据）。
+- **工程**：新增 `scripts/doctor.mjs`（只读离线自检，不输出凭据）与 `scripts/probe-live.mjs`（经 3426 的只读 `GET /v1/models`，拒绝直连 3425）；`package.json` 增加 `check` / `doctor` / `probe` 脚本与 `files` 里的 `scripts`；README 补 CodeArts 模型表/文件对照/选项/已知限制/测试命令；NOTICE 更新；`docs/internals.md` 补并发节流核对、SSE/超时/错误/目录缓存/安全默认。
+
+怎么验证：
+- `node --test "tests/*.test.mjs"`：全部通过（含既有 361 项与新增 redact / r3-hardening / safe-defaults / doctor-probe 用例），0 失败，exit 0。
+- `node scripts/doctor.mjs`：通过，0 失败；`node scripts/check-ua.mjs .`：失败 0（保留原有 2 条警告）。
+- 改动与新增 `.mjs` 文件 `node --check` 全部通过。
+- 补丁集 `plugin-patches/magpie-officeace/` 在 `_upstream/officeace-0.3.9` 临时副本上实测 `git apply --check`、apply 与 `reapply.ps1` 通过。
+- 证据档位：单元/端到端 mock + 静态审查；未重载插件、未发真实上游请求。
+
+未验证：
+- 未执行 `magpie plugin off/on`、未重启网关；运行中的 3425 是否加载新代码未验证。
+- 未对真实上游压测首包/空闲超时、429 冷却阈值与 `Retry-After` 解析、403 分类文案。
+- `scripts/probe-live.mjs --run` 未执行；真实会话里的 `model` 透传后宿主 swapped 判定未测。
+- 临时 AK/SK 续期与 IAM 手机号读取逻辑未改，但未做真机续期回归。
+
 ## 0.3.9 — 2026-12-05
 
 **给带工具调用的请求默认加 `tool_stream: true`（#54）：GLM-5.x 会把 `delta.tool_calls` 憋到整段参数
@@ -24,7 +120,7 @@ agent 每次都在同一个地方再断一次。**
 - **异步失败要接住**：`auth.set` 返回 Promise，原来的 `try/catch` 只拦同步异常。
 - **测试的假宿主改成照宿主规矩办事**：拿不到 `path.id`/`body` 就不记录。这条改动让 #58 的测试
   在错误实现下真的会红 —— 已验证回退成扁平形状时 `chat renew` 那条立刻失败。
-- 贡献者 [@Johorion](https://github.com/Johorion) 定位并提交（PR #63），附 magpie 宿主源码依据。
+- 贡献者 [@cy078891](https://github.com/cy078891) 定位并提交（PR #63），附 magpie 宿主源码依据。
 
 ## 0.3.7 — 2026-12-01
 
@@ -84,7 +180,7 @@ agent 每次都在同一个地方再断一次。**
 - **内容与 0.3.3 完全相同**：`runsOut` 夹到承载窗口自己的剩余；`.trial` 桶（不带到期时间）也算活桶；
   每个活动桶各自带自己的失效时刻。
 - **为什么必须换版本号**：`github:` 安装按 `package.json` 的 `version` 判缓存，同版本号重装会命中
-  bun 缓存 —— 本机装的就是 `@GH@Johorion-magpie-officeace-34570bd`（只有 #48），`magpie plugin list`
+  bun 缓存 —— 本机装的就是 `@GH@MYCF711-magpie-officeace-34570bd`（只有 #48），`magpie plugin list`
   却显示 0.3.3。见 AGENTS.md 坑表第 13 条。
 
 ## 0.3.3 — 2026-11-20
@@ -195,7 +291,7 @@ agent 每次都在同一个地方再断一次。**
 
 - 图标：原来是手工 PNG 的旧版，现用 `www.huaweicloud.com` 的官方 96×96 图，等比放到
   128×128 透明画布内嵌为 data URI（9.9 KB），在 magpie 的 36×36 圆角格子里不留底板边。
-- `magpie.summary` 由字符串改成 `{"zh": …, "en": …}`。Johorion/magpie#394 的 `ownSummary`
+- `magpie.summary` 由字符串改成 `{"zh": …, "en": …}`。yetone/magpie#394 的 `ownSummary`
   读的是 `map[string]string`，字符串会被整个丢掉——所以 **0.2.6 之前即使写了 summary，
   卡片上也显示不出来**；改成对象后中英各一（153 B / 157 B，上限 300）。
 
@@ -288,7 +384,7 @@ agent 每次都在同一个地方再断一次。**
 # 更新记录
 
 > 每个版本一节，**一条一行**，说用户能感知的变化。
-> 格式与发布流程见 [magpie-plugin-scaffold](https://github.com/Johorion/magpie-plugin-scaffold) 的 [UPDATING.md](https://github.com/Johorion/magpie-plugin-scaffold/blob/main/UPDATING.md)。
+> 格式与发布流程见 [magpie-plugin-scaffold](https://github.com/MYCF711/magpie-plugin-scaffold) 的 [UPDATING.md](https://github.com/MYCF711/magpie-plugin-scaffold/blob/main/UPDATING.md)。
 
 ## 未发布
 

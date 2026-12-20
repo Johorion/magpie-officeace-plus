@@ -24,8 +24,8 @@ curl -s "https://usemagpie.ai/api/latest?channel=stable" | grep -o '"version":"[
 **稳定版版本号变了**，才需要重提取契约（脚手架的 `extract-contract.py`）→
 跑 `contract-diff.mjs` → 看差集里有没有「不写会关掉某个能力」的字段。
 完整判据见脚手架的
-[HOOKS.md](https://github.com/Johorion/magpie-plugin-scaffold/blob/main/HOOKS.md) 顶部
-与 [UPDATING.md](https://github.com/Johorion/magpie-plugin-scaffold/blob/main/UPDATING.md) 第七节。
+[HOOKS.md](https://github.com/MYCF711/magpie-plugin-scaffold/blob/main/HOOKS.md) 顶部
+与 [UPDATING.md](https://github.com/MYCF711/magpie-plugin-scaffold/blob/main/UPDATING.md) 第七节。
 
 ---
 
@@ -38,7 +38,7 @@ curl -s "https://usemagpie.ai/api/latest?channel=stable" | grep -o '"version":"[
 | **改模型目录** | internals 的「模型：26 / 9 / 7」 | 只列真能调的；`model_name` 做了 trim |
 | **改额度 / 签到** | internals 的「额度分桶」 | 三个桶各自语义对；查询失败不吞；跳过 `aside` 桶 |
 | **代码写完，准备交付** | [CHECKLIST.md](./CHECKLIST.md) 的 **A 表** | A 表全勾 + check 脚本退出 0 |
-| **要发版本** | [UPDATING.md](https://github.com/Johorion/magpie-plugin-scaffold/blob/main/UPDATING.md)（七步） | CHECKLIST B 表全勾 + 四条验证 |
+| **要发版本** | [UPDATING.md](https://github.com/MYCF711/magpie-plugin-scaffold/blob/main/UPDATING.md)（七步） | CHECKLIST B 表全勾 + 四条验证 |
 
 **最容易漏的是最后一行。** 禁止直接推 main；只能推功能分支，PR 的 `rules` 全绿并合并后才发布。
 

@@ -1,13 +1,14 @@
-// 对话转发
+// 对话转发：Basic 鉴权、模型 id 还原与成功响应回显归一
 //
 // ═══════════════════════════════════════════════════════════════════
-// 这个插件只做一件事
+// 这个模块负责对话链路的三件事
 // ═══════════════════════════════════════════════════════════════════
 //
 // OfficeAce 的 /v2 端点要 `Authorization: Basic base64(appKey:appSecret)`，
 // 而 magpie 底下的 AI SDK 只会发 `Bearer` ——
-// 这个插件把 Bearer 改写成 Basic，把 `officeace/<id>` 还原成厂商 id，
-// 别的原样转发。上游本来就是 OpenAI 协议，没有协议转换。
+// 这个模块把 Bearer 改写成 Basic，把 `officeace/<id>` 还原成厂商 id；
+// 成功响应里的 `model` 统一回显为请求公开 id（JSON / SSE，缺 content-type
+// 时按内容嗅探），纯文本原样透传、不追加 [DONE]。其余内容与协议不变。
 //
 // ═══════════════════════════════════════════════════════════════════
 // 非 2xx 时「续期一次再重发」有没有意义
@@ -30,25 +31,589 @@ import {
   isBasicCredentialRejection,
 } from "./credential.mjs"
 import { basicAuthorization } from "./crypto.mjs"
+import { apiModelIdOf, officeAceModelCapabilitiesOf, publicModelIdOf } from "./models.mjs"
+import { redactSummary, redactText } from "./redact.mjs"
+import { createHash } from "node:crypto"
 
 /** provider id 前缀 */
 const PREFIX = "officeace/"
 
+/** 回显目标：请求公开 id；旧别名与 raw id 都归一到公开 id，并保留请求的前缀形态。 */
+export function echoModelTargetOf(requestedModel) {
+  if (typeof requestedModel !== "string" || requestedModel.length === 0) return ""
+  const raw = requestedModel.startsWith(PREFIX) ? requestedModel.slice(PREFIX.length) : requestedModel
+  const publicId = publicModelIdOf(raw)
+  if (!publicId) return ""
+  return requestedModel.startsWith(PREFIX) ? `${PREFIX}${publicId}` : publicId
+}
+
+// ---- 429 Retry-After、冷却与中文 hint --------------------------------------
+
+const COOLDOWN_MAX_MS = 30 * 60 * 1000
+const DEFAULT_RATE_LIMIT_COOLDOWN_MS = 60_000
+const COOLDOWN_STRIKE_WINDOW_MS = 10 * 60 * 1000
+const chatCooldowns = new Map() // sha256(appKey+base) → { until, strikes, lastAt }
+
+/** 测试用：清空 OfficeAce 对话冷却表。 */
+export function clearChatCooldowns() {
+  chatCooldowns.clear()
+}
+
+const HINT_402 = "上游返回 402（额度/余额不足）：请检查账号积分或套餐余量；插件不代扣费。"
+const HINT_403 = "上游权限或风控拒绝（403）：请稍后重试或确认账号已开通该模型；不是登录失效。"
+const HINT_404 = "上游返回 404：模型名不对，或该模型不在这个账号的套餐里。"
+const HINT_429 = "OfficeAce 当前限流（429）：已暂停该账号的请求，稍后会自动恢复，也可以先切换到其他模型。"
+const HINT_5XX = "上游服务错误（5xx）：稍后重试，magpie 会按策略切换账号或模型。"
+const HINT_CAPTCHA = "上游要求人机验证（验证码/滑块）：插件如实上报，不代为识别或绕过；请在官方页面手动完成后重试。"
+const CAPTCHA_PATTERN = /captcha|验证码|人机验证|滑块|slider|verify.{0,8}human/i
+
+function rateLimitHintOf(seconds) {
+  const secs = Math.max(1, Math.ceil(Number(seconds) || 0))
+  return `OfficeAce 当前限流（429），已暂停该账号约 ${secs} 秒；冷却期内请求不再发往上游，稍后会自动恢复，也可以先切换到其他模型。`
+}
+
+/** 连续 429 在 10 分钟内翻倍冷却，最长 30 分钟；返回本次等待毫秒。 */
+function nextRateLimitCooldownMs(key, retryAfter, nowMs) {
+  const headerMs = retryAfterMsOf(retryAfter, nowMs)
+  const base = Math.min(Math.max(headerMs ?? DEFAULT_RATE_LIMIT_COOLDOWN_MS, 1_000), COOLDOWN_MAX_MS)
+  const prev = chatCooldowns.get(key)
+  const strikes =
+    prev && nowMs - prev.lastAt <= COOLDOWN_STRIKE_WINDOW_MS
+      ? Math.min(prev.strikes + 1, 6)
+      : 1
+  const waitMs = Math.min(base * (2 ** (strikes - 1)), COOLDOWN_MAX_MS)
+  chatCooldowns.set(key, { until: nowMs + waitMs, strikes, lastAt: nowMs })
+  return waitMs
+}
+
+/** 成功响应不能清掉刚写入的冷却；安静超过 10 分钟才忘掉连续计数。 */
+function noteCooldownSuccess(key, nowMs) {
+  const current = chatCooldowns.get(key)
+  if (!current) return
+  if (current.until <= nowMs && nowMs - current.lastAt > COOLDOWN_STRIKE_WINDOW_MS) {
+    chatCooldowns.delete(key)
+  }
+}
+
+/** Retry-After 秒数或 HTTP 日期 → 毫秒；不可读返回 undefined。 */
+export function retryAfterMsOf(value, now = Date.now()) {
+  if (value === null || value === undefined) return undefined
+  const raw = String(value).trim()
+  if (!raw) return undefined
+  if (/^\d+(?:\.\d+)?$/.test(raw)) {
+    const secs = Number(raw)
+    return Number.isFinite(secs) && secs >= 0 ? Math.round(secs * 1000) : undefined
+  }
+  const at = Date.parse(raw)
+  if (Number.isNaN(at)) return undefined
+  return Math.max(0, at - now)
+}
+
+function cooldownKeyOf(cred) {
+  return createHash("sha256").update(`${cred?.modelAppKey ?? ""}\n${cred?.maasBaseUrl ?? ""}`).digest("hex").slice(0, 16)
+}
+
+/** 中文 hint + 分类（只用 ASCII header 传中文时 percent-encode）。 */
+function officeAceHintOf(status, text = "") {
+  const body = String(text ?? "")
+  if (CAPTCHA_PATTERN.test(body)) return { category: "captcha_required", hint: HINT_CAPTCHA }
+  if (status === 402) return { category: "quota_exhausted", hint: HINT_402 }
+  if (status === 403) {
+    if (/风控|risk[\s_-]?control|blacklist|黑名单/i.test(body)) return { category: "risk_control", hint: "上游风控拦截（403）：请稍后重试或更换网络出口；不是登录失效。" }
+    if (/内容|content[\s_-]?filter|审核|敏感|违规|policy|safety|moderation/i.test(body)) return { category: "content_filtered", hint: "上游内容过滤拦截（403）：请调整提示词或输入内容后重试。" }
+    return { category: "permission_denied", hint: HINT_403 }
+  }
+  if (status === 404) return { category: "model_unavailable", hint: HINT_404 }
+  if (status === 429) return { category: "rate_limited", hint: HINT_429 }
+  if (status >= 500) return { category: "upstream_error", hint: HINT_5XX }
+  return null
+}
+
 /**
- * 把 magpie 的 `officeace/<id>` 还原成厂商自己的 id。
+ * 把 magpie 的 `officeace/<id>` 还原成厂商自己的 id，并把公开 id / 旧别名
+ * 映射回上游 raw id（见 src/constants.mjs 的 PUBLIC_MODEL_IDS / API_MODEL_IDS）。
+ *
+ * 思考强度：有档位的模型把 `reasoningEffort` / `reasoning.effort` / 宿主
+ * `X-Magpie-Effort` 统一成上游字段 `reasoning_effort`；官方未声明档位的已知模型
+ * 清掉这些字段，避免把宿主默认档位发给不支持的上游。
  */
-export function stripPrefix(body) {
+export function stripPrefix(body, { effort } = {}) {
   if (typeof body !== "string" || body.length === 0) return body
   try {
     const parsed = JSON.parse(body)
-    if (typeof parsed?.model === "string" && parsed.model.startsWith(PREFIX)) {
-      parsed.model = parsed.model.slice(PREFIX.length)
-      return JSON.stringify(parsed)
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return body
+    let changed = false
+    if (typeof parsed.model === "string" && parsed.model.length > 0) {
+      const raw = parsed.model.startsWith(PREFIX) ? parsed.model.slice(PREFIX.length) : parsed.model
+      const upstream = apiModelIdOf(raw)
+      if (upstream && upstream !== parsed.model) {
+        parsed.model = upstream
+        changed = true
+      }
+      const caps = officeAceModelCapabilitiesOf(raw)
+      let requested = ""
+      if (typeof parsed.reasoning_effort === "string" && parsed.reasoning_effort.trim()) {
+        requested = parsed.reasoning_effort.trim()
+      } else if (typeof parsed.reasoningEffort === "string" && parsed.reasoningEffort.trim()) {
+        requested = parsed.reasoningEffort.trim()
+      } else if (parsed.reasoning && typeof parsed.reasoning === "object" && typeof parsed.reasoning.effort === "string" && parsed.reasoning.effort.trim()) {
+        requested = parsed.reasoning.effort.trim()
+        delete parsed.reasoning
+        changed = true
+      } else if (typeof effort === "string" && effort.trim()) {
+        requested = effort.trim()
+      }
+      if ("reasoningEffort" in parsed) {
+        delete parsed.reasoningEffort
+        changed = true
+      }
+      if (caps.known) {
+        if (caps.efforts.length > 0) {
+          if (requested) {
+            const value = requested.toLowerCase()
+            if (parsed.reasoning_effort !== value) {
+              parsed.reasoning_effort = value
+              changed = true
+            }
+          }
+        } else {
+          if ("reasoning_effort" in parsed) {
+            delete parsed.reasoning_effort
+            changed = true
+          }
+          if (parsed.reasoning && typeof parsed.reasoning === "object" && "effort" in parsed.reasoning) {
+            const rest = { ...parsed.reasoning }
+            delete rest.effort
+            if (Object.keys(rest).length === 0) delete parsed.reasoning
+            else parsed.reasoning = rest
+            changed = true
+          }
+        }
+      }
     }
+    return changed ? JSON.stringify(parsed) : body
   } catch {
     // 不是 JSON 就原样透传
   }
   return body
+}
+
+/** 请求体里的公开模型 id（回显改写用，必须在 stripPrefix 之前读）。 */
+export function modelOfBody(body) {
+  if (typeof body !== "string" || body.length === 0) return null
+  try {
+    const parsed = JSON.parse(body)
+    return typeof parsed?.model === "string" && parsed.model.length > 0 ? parsed.model : null
+  } catch {
+    return null
+  }
+}
+
+function rewriteJsonModel(text, requestedModel) {
+  if (!requestedModel) return { text, changed: false }
+  let obj
+  try {
+    obj = JSON.parse(text)
+  } catch {
+    return { text, changed: false }
+  }
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) return { text, changed: false }
+  const hasModel = Object.prototype.hasOwnProperty.call(obj, "model")
+  if (!hasModel && !Array.isArray(obj.choices)) return { text, changed: false }
+  if (hasModel && obj.model === requestedModel) return { text, changed: false }
+  obj.model = requestedModel
+  return { text: JSON.stringify(obj), changed: true }
+}
+
+/**
+ * SSE 逐事件改写 model：带 `model` 或带 `choices` 的 JSON 事件统一回显请求公开 id；
+ * 其他事件与注释逐字节保留。跨 chunk 切行、多行 data、CRLF 与 [DONE] 都按 SSE 规范处理。
+ */
+function rewriteSseModel(stream, requestedModel) {
+  const dec = new TextDecoder()
+  const enc = new TextEncoder()
+  const reader = stream.getReader()
+  let pending = ""
+  let eventLines = []
+  let finished = false
+  const emitRaw = (controller, lines) => {
+    for (const raw of lines) controller.enqueue(enc.encode(raw + "\n"))
+  }
+  const flushEvent = (controller) => {
+    if (eventLines.length === 0) return
+    const lines = eventLines
+    eventLines = []
+    const dataLines = []
+    for (const raw of lines) {
+      const content = raw.endsWith("\r") ? raw.slice(0, -1) : raw
+      if (!content.startsWith("data:")) continue
+      const value = content.slice(5)
+      dataLines.push(value.startsWith(" ") ? value.slice(1) : value)
+    }
+    if (dataLines.length === 0) {
+      emitRaw(controller, lines)
+      return
+    }
+    const joined = dataLines.join("\n").trim()
+    if (!joined || joined === "[DONE]") {
+      emitRaw(controller, lines)
+      return
+    }
+    let ev
+    try {
+      ev = JSON.parse(joined)
+    } catch {
+      emitRaw(controller, lines)
+      return
+    }
+    if (!ev || typeof ev !== "object" || Array.isArray(ev)) {
+      emitRaw(controller, lines)
+      return
+    }
+    const hasModel = typeof ev.model === "string"
+    if (!hasModel && !Array.isArray(ev.choices)) {
+      emitRaw(controller, lines)
+      return
+    }
+    if (hasModel && ev.model === requestedModel) {
+      emitRaw(controller, lines)
+      return
+    }
+    ev.model = requestedModel
+    const cr = lines.some((line) => line.endsWith("\r")) ? "\r" : ""
+    let inserted = false
+    for (const raw of lines) {
+      const content = raw.endsWith("\r") ? raw.slice(0, -1) : raw
+      if (content.startsWith("data:")) {
+        if (!inserted) {
+          controller.enqueue(enc.encode(`data: ${JSON.stringify(ev)}${cr}\n`))
+          inserted = true
+        }
+      } else {
+        controller.enqueue(enc.encode(raw + "\n"))
+      }
+    }
+  }
+  return new ReadableStream({
+    async pull(controller) {
+      for (;;) {
+        if (finished) {
+          controller.close()
+          return
+        }
+        let idx
+        let advanced = false
+        let produced = false
+        while ((idx = pending.indexOf("\n")) >= 0) {
+          const raw = pending.slice(0, idx)
+          pending = pending.slice(idx + 1)
+          if (raw === "" || raw === "\r") {
+            flushEvent(controller)
+            controller.enqueue(enc.encode(raw + "\n"))
+            produced = true
+          } else {
+            eventLines.push(raw)
+          }
+          advanced = true
+        }
+        // Yield only after an event boundary produced output. A partial event
+        // block (data lines without a blank line yet) must keep reading so EOF
+        // flushes it and closes the stream instead of hanging the reader.
+        if (advanced && produced) return
+        const { done, value } = await reader.read()
+        if (done) {
+          finished = true
+          pending += dec.decode()
+          if (pending) {
+            eventLines.push(pending)
+            pending = ""
+          }
+          flushEvent(controller)
+          controller.close()
+          return
+        }
+        pending += dec.decode(value, { stream: true })
+      }
+    },
+    cancel(reason) {
+      if (finished) return
+      finished = true
+      return reader.cancel(reason)
+    },
+  })
+}
+
+function concatChunks(chunks) {
+  let total = 0
+  for (const chunk of chunks) total += chunk.length
+  const out = new Uint8Array(total)
+  let offset = 0
+  for (const chunk of chunks) {
+    out.set(chunk, offset)
+    offset += chunk.length
+  }
+  return out
+}
+
+function replayStream(reader, chunks) {
+  let index = 0
+  return new ReadableStream({
+    async pull(controller) {
+      if (index < chunks.length) {
+        controller.enqueue(chunks[index++])
+        return
+      }
+      try {
+        const { done, value } = await reader.read()
+        if (done) {
+          controller.close()
+          return
+        }
+        if (value) controller.enqueue(value)
+      } catch (e) {
+        controller.error(e)
+      }
+    },
+    cancel(reason) {
+      try {
+        return reader.cancel(reason)
+      } catch {
+        return undefined
+      }
+    },
+  })
+}
+
+const SSE_FIELD_LINE_RE = /^(data|event|id|retry)(?::|$)/
+
+function isAbortOrTimeoutError(error) {
+  const name = String(error?.name ?? "")
+  return name === "AbortError" || name === "TimeoutError" || /abort/i.test(name)
+}
+
+/** 读取上游正文失败时的明确错误响应（不返回已被消费的 200 Response）。 */
+function readFailureResponse(error) {
+  const detail = redactSummary(error?.message ?? error, 200)
+  return Response.json(
+    { error: { type: "upstream_error", message: `读取上游响应失败${detail ? `：${detail}` : ""}` } },
+    { status: 502, headers: { "x-magpie-error-category": "upstream_error" } },
+  )
+}
+
+/**
+ * 缺 content-type（或 text/plain）时按内容嗅探：JSON / SSE / 纯文本。
+ * SSE 必须真的出现带 model 或 choices 的 JSON 事件才算，避免误伤
+ * 以 `data:` 或 `:` 开头的普通文本。
+ */
+function classifyAmbiguousBody(rawText, eof) {
+  const text = String(rawText ?? "").replace(/^\uFEFF/, "")
+  const trimmed = text.trimStart()
+  if (!trimmed) return eof ? "text" : "wait"
+  if (trimmed[0] === "{" || trimmed[0] === "[") return "json"
+
+  const lines = text.split("\n")
+  let partial = ""
+  if (!eof && !text.endsWith("\n")) partial = lines.pop() ?? ""
+  const eventData = []
+  const checkEvent = () => {
+    if (eventData.length === 0) return null
+    const joined = eventData.join("\n").trim()
+    eventData.length = 0
+    if (!joined || joined === "[DONE]") return null
+    if (!joined.startsWith("{") && !joined.startsWith("[")) return "text"
+    try {
+      const ev = JSON.parse(joined)
+      if (!ev || typeof ev !== "object" || Array.isArray(ev)) return "text"
+      if (typeof ev.model === "string" || Array.isArray(ev.choices)) return "sse"
+      return null
+    } catch {
+      return null
+    }
+  }
+  const inspectCurrentEvent = () => {
+    const payload = eventData.join("\n").trim()
+    if (!payload) return null
+    if (!payload.startsWith("{") && !payload.startsWith("[")) {
+      if (payload === "[DONE]" || "[DONE]".startsWith(payload)) return null
+      return "text"
+    }
+    try {
+      const ev = JSON.parse(payload)
+      if (ev && typeof ev === "object" && !Array.isArray(ev) && (typeof ev.model === "string" || Array.isArray(ev.choices))) {
+        return "sse"
+      }
+    } catch {}
+    return null
+  }
+
+  for (const rawLine of lines) {
+    const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine
+    if (line === "") {
+      const result = checkEvent()
+      if (result) return result
+      continue
+    }
+    if (line.startsWith(":")) continue
+    if (line.startsWith("data:")) {
+      let value = line.slice(5)
+      if (value.startsWith(" ")) value = value.slice(1)
+      eventData.push(value)
+      const early = inspectCurrentEvent()
+      if (early) return early
+      continue
+    }
+    if (SSE_FIELD_LINE_RE.test(line)) continue
+    return "text"
+  }
+
+  if (!eof) {
+    if (partial) {
+      const p = partial.replace(/\r$/, "")
+      if (p.startsWith(":")) return "wait"
+      const isFieldPrefix = ["data", "event", "id", "retry"].some(
+        (field) => field.startsWith(p) || p === field || p.startsWith(`${field}:`),
+      )
+      if (!isFieldPrefix) return "text"
+      if (p.startsWith("data:")) {
+        let value = p.slice(5)
+        if (value.startsWith(" ")) value = value.slice(1)
+        eventData.push(value)
+        const early = inspectCurrentEvent()
+        eventData.pop()
+        if (early) return early
+      }
+      return "wait"
+    }
+    return "wait"
+  }
+
+  if (partial) {
+    const line = partial.replace(/\r$/, "")
+    if (line.startsWith("data:")) {
+      let value = line.slice(5)
+      if (value.startsWith(" ")) value = value.slice(1)
+      eventData.push(value)
+    } else if (line !== "" && !line.startsWith(":") && !SSE_FIELD_LINE_RE.test(line)) {
+      return "text"
+    }
+  }
+  const result = checkEvent()
+  return result === "sse" ? "sse" : "text"
+}
+
+async function rewriteAmbiguousResponse(response, requestedModel) {
+  const reader = response.body.getReader()
+  const decoder = new TextDecoder()
+  const chunks = []
+  let probe = ""
+  let kind = "wait"
+  try {
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) {
+        probe += decoder.decode()
+        kind = classifyAmbiguousBody(probe, true)
+        break
+      }
+      if (value && value.length) {
+        chunks.push(value)
+        probe += decoder.decode(value, { stream: true })
+      }
+      kind = classifyAmbiguousBody(probe, false)
+      if (kind !== "wait") break
+    }
+  } catch (e) {
+    try {
+      await reader.cancel(e)
+    } catch {}
+    throw e
+  }
+
+  if (kind === "json") {
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) {
+        probe += decoder.decode()
+        break
+      }
+      if (value && value.length) {
+        chunks.push(value)
+        probe += decoder.decode(value, { stream: true })
+      }
+    }
+    const text = probe.replace(/^\uFEFF/, "")
+    const rewritten = rewriteJsonModel(text, requestedModel)
+    const headers = new Headers(response.headers)
+    if (!rewritten.changed) {
+      return new Response(concatChunks(chunks), {
+        status: response.status,
+        statusText: response.statusText,
+        headers,
+      })
+    }
+    headers.delete("content-length")
+    headers.delete("content-encoding")
+    return new Response(rewritten.text, { status: response.status, statusText: response.statusText, headers })
+  }
+
+  if (kind === "sse") {
+    const headers = new Headers(response.headers)
+    headers.delete("content-length")
+    headers.delete("content-encoding")
+    return new Response(rewriteSseModel(replayStream(reader, chunks), requestedModel), {
+      status: response.status,
+      statusText: response.statusText,
+      headers,
+    })
+  }
+
+  // Plain text (including text starting with `data:` or `:`): byte-for-byte
+  // pass-through, original headers intact, no appended [DONE].
+  return new Response(replayStream(reader, chunks), {
+    status: response.status,
+    statusText: response.statusText,
+    headers: new Headers(response.headers),
+  })
+}
+
+/**
+ * 成功响应回显：把 JSON / SSE 里的 model 统一改写为请求的公开模型 id，
+ * 避免上游 raw id 泄漏与宿主误判换模型。错误响应保持原样。
+ */
+export async function rewriteEchoResponse(response, requestedModel) {
+  const targetModel = echoModelTargetOf(requestedModel)
+  if (!response || !response.ok || !targetModel || response.status === 204 || response.status === 205) return response
+  const rawType = response.headers.get("content-type") || ""
+  const type = rawType.trim().toLowerCase()
+  const headers = new Headers(response.headers)
+  if (type.includes("text/event-stream") && response.body) {
+    headers.delete("content-length")
+    headers.delete("content-encoding")
+    return new Response(rewriteSseModel(response.body, targetModel), {
+      status: response.status,
+      statusText: response.statusText,
+      headers,
+    })
+  }
+  if (type.includes("application/json") || type.includes("+json")) {
+    let text
+    try {
+      text = await response.text()
+    } catch (error) {
+      if (isAbortOrTimeoutError(error)) throw error
+      return readFailureResponse(error)
+    }
+    const rewritten = rewriteJsonModel(text, targetModel)
+    headers.delete("content-length")
+    headers.delete("content-encoding")
+    return new Response(rewritten.text, { status: response.status, statusText: response.statusText, headers })
+  }
+  // Missing content-type (or text/plain): sniff the actual body so an SSE/JSON
+  // answer still has its model normalised while plain text stays untouched.
+  if ((!type || type.startsWith("text/plain")) && response.body) {
+    return rewriteAmbiguousResponse(response, targetModel)
+  }
+  return response
 }
 
 /**
@@ -61,7 +626,7 @@ export function stripPrefix(body) {
  * @param {() => Promise<object|undefined>} [opts.renew] 硬续期（失败抛）
  * @returns {Promise<Response>}
  */
-export async function chatFetch({ input, init, credential, renew }) {
+export async function chatFetch({ input, init, credential, renew, now = Date.now }) {
   const req = input instanceof Request ? input : null
   const url =
     typeof input === "string"
@@ -72,10 +637,36 @@ export async function chatFetch({ input, init, credential, renew }) {
 
   let body = init?.body
   if (body === undefined && req) body = await req.text()
-  body = stripPrefix(body)
+  const requestedModel = modelOfBody(body)
+  const requestHeaders = new Headers(init?.headers ?? req?.headers ?? undefined)
+  const headerEffort = requestHeaders.get("x-magpie-effort") ?? requestHeaders.get("x-magpie-reasoning-effort") ?? ""
+  body = stripPrefix(body, { effort: headerEffort })
 
   const target = `${maasBase(credential)}${CHAT_PATH}`
   const signal = init?.signal ?? req?.signal ?? AbortSignal.timeout(REQUEST_TIMEOUT_MS)
+  const cKey = cooldownKeyOf(credential)
+  const nowMs = now()
+  const cooldown = chatCooldowns.get(cKey)
+  if (cooldown && cooldown.until > nowMs) {
+    const secs = Math.max(1, Math.ceil((cooldown.until - nowMs) / 1000))
+    return Response.json(
+      {
+        error: {
+          type: "rate_limit_exceeded",
+          message: `OfficeAce（华为 MaaS）限流冷却中，请 ${secs} 秒后再试（冷却期内请求未发往上游；也可以先切换到其他模型）`,
+          provider_status: 429,
+        },
+      },
+      {
+        status: 429,
+        headers: {
+          "retry-after": String(secs),
+          "x-magpie-error-category": "rate_limited",
+          "x-magpie-error-hint": encodeURIComponent(rateLimitHintOf(secs)),
+        },
+      },
+    )
+  }
 
   const call = (cred) =>
     fetch(target, {
@@ -100,16 +691,25 @@ export async function chatFetch({ input, init, credential, renew }) {
     throw e
   }
 
-  if (response.ok) return response
+  if (response.ok) {
+    noteCooldownSuccess(cKey, now())
+    return rewriteEchoResponse(response, requestedModel)
+  }
 
   // ── 失败：判断要不要续期后重发 ──
   const text = await response.text().catch(() => "")
   let finalStatus = response.status
   let finalText = text
+  let finalHeaders = response.headers
   let renewal = "not-attempted" // 四态，不是布尔
 
+  // `APIG.1009` 是模型网关的 Basic AppKey/AppSecret 被拒，与 OAuth/STS 登录态无关：
+  // 拿它去续期只会白消费一次性的 refresh_token（续期后 Basic 指纹不变，重试仍然 401）。
+  const badAppKeyAtFirst = errorKindOf(finalText) === "bad-app-key"
   const shouldRenew =
-    renew && (finalStatus === 401 || isBasicCredentialRejection(finalStatus, finalText))
+    renew &&
+    !badAppKeyAtFirst &&
+    (finalStatus === 401 || isBasicCredentialRejection(finalStatus, finalText))
 
   if (shouldRenew) {
     const before = basicAuthFingerprint(credential)
@@ -126,13 +726,35 @@ export async function chatFetch({ input, init, credential, renew }) {
     } else if (basicAuthFingerprint(renewed) !== before) {
       renewal = "changed"
       const retry = await call(renewed)
-      if (retry.ok) return retry
+      if (retry.ok) {
+        noteCooldownSuccess(cKey, now())
+        return rewriteEchoResponse(retry, requestedModel)
+      }
       finalStatus = retry.status
       finalText = await retry.text().catch(() => "")
+      finalHeaders = retry.headers
     } else {
       // 续期跑了，但决定鉴权的三个字段逐字节没变 ⇒ 重发没有意义
       renewal = "unchanged"
     }
+  }
+
+  let info = officeAceHintOf(finalStatus, finalText)
+  const headers = {}
+  const finalKind = errorKindOf(finalText)
+  if (finalKind === "bad-app-key") {
+    // 宿主对裸 401 会把账号标成需要重新登录；这里明确告诉它登录仍然有效。
+    headers["x-magpie-sign-in"] = "kept"
+  }
+  if (finalStatus === 429) {
+    const waitMs = nextRateLimitCooldownMs(cKey, finalHeaders?.get?.("retry-after"), now())
+    const secs = Math.max(1, Math.ceil(waitMs / 1000))
+    info = { category: "rate_limited", hint: rateLimitHintOf(secs) }
+    headers["retry-after"] = String(secs)
+  }
+  if (info) {
+    headers["x-magpie-error-category"] = info.category
+    headers["x-magpie-error-hint"] = encodeURIComponent(info.hint)
   }
 
   return Response.json(
@@ -141,13 +763,14 @@ export async function chatFetch({ input, init, credential, renew }) {
         type: "provider_error",
         message:
           `OfficeAce（华为 MaaS）返回 HTTP ${finalStatus}：` +
-          `${finalText.slice(0, 200)}（${diagnose(finalStatus, renewal, errorKindOf(finalText))}）`,
+          `${redactSummary(finalText, 200)}（${diagnose(finalStatus, renewal, finalKind)}）` +
+          `${info?.hint ? `（${redactText(info.hint)}）` : ""}`,
         provider_status: finalStatus,
         credential_rejected: isBasicCredentialRejection(finalStatus, finalText),
         renewal_outcome: renewal,
       },
     },
-    { status: finalStatus >= 400 ? finalStatus : 502 },
+    { status: finalStatus >= 400 ? finalStatus : 502, headers },
   )
 }
 
