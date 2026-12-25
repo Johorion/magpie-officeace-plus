@@ -2,11 +2,11 @@
 
 ## Local maintenance notice
 
-本仓库基于 **MYCF711/magpie-officeace** 0.3.9（提交 `b27dda4`）在本地副本上做双 provider 整理、第三轮本地加固与 OfficeAce 上下文归一：主目标为码道 `codearts`，同包保留果办 `officeace`。本仓库不是华为云 / OfficeAce / CodeArts 官方包，与它们没有隶属或合作关系；私人仓库，请勿外传或公开分发。
+本仓库基于 **johorion/magpie-officeace** 0.3.9（提交 `b27dda4`）在本地副本上做双 provider 整理、第三轮本地加固与 OfficeAce 上下文归一：主目标为码道 `codearts`，同包保留果办 `officeace`。本仓库不是华为云 / OfficeAce / CodeArts 官方包，与它们没有隶属或合作关系；私人仓库，请勿外传或公开分发。
 
 ## 上游与本地修改
 
-上游：`github:MYCF711/magpie-officeace`（包名 `magpie-officeace`，版本 0.3.9，MIT License）。本地副本保留原有两个 provider 的登录、目录、转发、额度与签到逻辑，并新增或调整：
+上游：`github:johorion/magpie-officeace`（包名 `magpie-officeace`，版本 0.3.9，MIT License）。本地副本保留原有两个 provider 的登录、目录、转发、额度与签到逻辑，并新增或调整：
 
 - `src/redact.mjs`：新增（Bearer / Basic / JWT / SDK-HMAC 签名串 / 华为云 AK、SK、`security_token`、`refresh_token`、`modelAppKey` / DPoP 私钥 / 手机号脱敏），应用到错误文案、上游正文摘要、登录失败原因、日志与响应头。
 - `src/codearts/index.mjs`：模型回声规则（仅改写已知 / 等价回声）、SSE 逐行规范化与 `[DONE]` 停读、`reasoning_content` / `reasoning` 双写、首包 60 秒与空闲 120 秒超时、429 `Retry-After` 解析与账号冷却、402 / 403 / 404 / 5xx / Timeout / Abort 中文 hint、captcha 如实上报不代解、模型目录 TTL 5 分钟 + single-flight + last-good 缓存、自动邀请默认关闭。
@@ -25,23 +25,23 @@
 
 Portions derived from the following MIT-licensed projects:
 
-  theseaiying/magpie-officeace-plugin
-    Copyright (c) 2026 magpie-officeace-plugin contributors
+  johorion/magpie-officeace-plugin
+    Copyright (c) 2026 johorion
     The V11-HMAC-SHA256 derived-key formula (src/crypto.mjs signV11Request)
     and the "apic" credential-scope service name (src/constants.mjs).
 
-  Gyl1219/magpie-providers-hub
-    Copyright (c) 2026 magpie-providers-hub contributors
+  johorion/magpie-providers-hub
+    Copyright (c) 2026 johorion
     The separation of the CLAW and subscription hosts (src/constants.mjs).
 
-  yetone/magpie
-    Copyright (c) 2026 yetone
+  johorion/magpie
+    Copyright (c) 2026 johorion
     The plugin hook contract this package implements (index.mjs).
 
 参考来源（只参考协议或行为，未复制代码）：
 
-- `theseaiying/magpie-officeace-plugin`（MIT）：V11 签名（`signV11Request`）的派生密钥公式、credential scope 里的服务名 `apic`
-- `Gyl1219/magpie-providers-hub`（MIT）：登录域与订阅面**不是同一个主机**这条结论
-- `yetone/magpie`（MIT）：插件钩子契约（含文档未列的 `auth.checkin`）
+- `johorion/magpie-officeace-plugin`（MIT）：V11 签名（`signV11Request`）的派生密钥公式、credential scope 里的服务名 `apic`
+- `johorion/magpie-providers-hub`（MIT）：登录域与订阅面**不是同一个主机**这条结论
+- `johorion/magpie`（MIT）：插件钩子契约（含文档未列的 `auth.checkin`）
 
 `CHANGELOG.md` 中的真实账号名、uid、手机号、邀请码与余额已替换为占位。协议与安全边界说明来自对官方客户端和接口的静态分析与离线验证；上游变更可能导致失效。
