@@ -6,7 +6,7 @@
 
 ## 本地修改
 
-本仓库在 magpie-officeace 0.3.9（MIT License）基础上做过双 provider 整理、本地加固与 OfficeAce 上下文归一，并合并了 0.3.9 系列 r12–r18 的修复（工具历史文本化、81011 content_filter 收尾、429 根因修复与窗口冷却、OfficeAce 模型审计与模型表补全）。保留原有的登录、目录、转发、额度与签到逻辑，并新增或调整：
+本仓库在 0.3.9 系列 MIT 许可代码基础上做过双 provider 整理、本地加固与 OfficeAce 上下文归一，并合并了 r12–r18 的修复（工具历史文本化、81011 content_filter 收尾、429 根因修复与窗口冷却、OfficeAce 模型审计与模型表补全）。保留原有的登录、目录、转发、额度与签到逻辑，并新增或调整：
 
 - `src/redact.mjs`：新增（Bearer / Basic / JWT / SDK-HMAC 签名串 / 华为云 AK、SK、`security_token`、`refresh_token`、`modelAppKey` / DPoP 私钥 / 手机号脱敏），应用到错误文案、上游正文摘要、登录失败原因、日志与响应头。
 - `src/codearts/index.mjs`：模型回声规则（仅改写已知 / 等价回声）、SSE 逐行规范化与 `[DONE]` 停读、`reasoning_content` / `reasoning` 双写、首包 60 秒与空闲 120 秒超时、429 `Retry-After` 解析与账号冷却、402 / 403 / 404 / 5xx / Timeout / Abort 中文 hint、captcha 如实上报不代解、模型目录 TTL 5 分钟 + single-flight + last-good 缓存、自动邀请默认关闭；r18 起对非 GLM 模型把工具历史折成文本，r13 起对流式/非流式 81011 按 content_filter 收尾。
