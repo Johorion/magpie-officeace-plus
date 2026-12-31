@@ -1,6 +1,6 @@
 # CHECKLIST —— 两张表，两个交付门
 
-> 给 `magpie-officeace`。`scripts/check.mjs`（在脚手架仓库里）只查**能自动查的那部分**；
+> 给 `magpie-officeace-plus`。`scripts/check.mjs`（在脚手架仓库里）只查**能自动查的那部分**；
 > 下面这些查不到，但漏了照样出事，而且通常**不报错**。
 >
 > 逐条勾，勾不上就是还没好。表格里的「判据」都能当场验。

@@ -23,9 +23,7 @@ curl -s "https://usemagpie.ai/api/latest?channel=stable" | grep -o '"version":"[
 
 **稳定版版本号变了**，才需要重提取契约（脚手架的 `extract-contract.py`）→
 跑 `contract-diff.mjs` → 看差集里有没有「不写会关掉某个能力」的字段。
-完整判据见脚手架的
-[HOOKS.md](https://github.com/MYCF711/magpie-plugin-scaffold/blob/main/HOOKS.md) 顶部
-与 [UPDATING.md](https://github.com/MYCF711/magpie-plugin-scaffold/blob/main/UPDATING.md) 第七节。
+完整判据见脚手架的 HOOKS.md 顶部与 UPDATING.md 第七节。
 
 ---
 
@@ -38,7 +36,7 @@ curl -s "https://usemagpie.ai/api/latest?channel=stable" | grep -o '"version":"[
 | **改模型目录** | internals 的「模型：26 / 9 / 7」 | 只列真能调的；`model_name` 做了 trim |
 | **改额度 / 签到** | internals 的「额度分桶」 | 三个桶各自语义对；查询失败不吞；跳过 `aside` 桶 |
 | **代码写完，准备交付** | [CHECKLIST.md](./CHECKLIST.md) 的 **A 表** | A 表全勾 + check 脚本退出 0 |
-| **要发版本** | [UPDATING.md](https://github.com/MYCF711/magpie-plugin-scaffold/blob/main/UPDATING.md)（七步） | CHECKLIST B 表全勾 + 四条验证 |
+| **要发版本** | UPDATING.md（七步） | CHECKLIST B 表全勾 + 四条验证 |
 
 **最容易漏的是最后一行。** 禁止直接推 main；只能推功能分支，PR 的 `rules` 全绿并合并后才发布。
 
@@ -54,7 +52,7 @@ curl -s "https://usemagpie.ai/api/latest?channel=stable" | grep -o '"version":"[
 | 4 | 报 `Failed to parse URL` | `maasBaseUrl` 可能是**不带协议的裸域名**，必须补 `https://`；也可能是空串 → 走回退 | internals 登录 |
 | 5 | 额度 / 签到接口回错、或回空 | 有**三个域**：额度与签到挂在**订阅面**，不是 CLAW 域；打错域就是这条症状 | internals 三个域 |
 | 6 | 列表里有模型，选中就报错 | 平台注册表给 26 个，其中 19 个**选不了** —— 只列真能调的，界面可见 7 个（**比少给更糟**） | internals 模型 26/9/7 |
-| 7 | 某个模型 id 一直 404，换什么头都没用 | `1017` 带 `maas_type: benefit` 重试**仍 404** —— 别照抄 CodeArts 那条路；换官方直连也没用（要 AK/SK 签名） | internals 模型 |
+| 7 | 某个模型 id 一直 404，换什么头都没用 | `1017` 带 `maas_type: benefit` 重试**仍 404** —— 别照抄 CodeArts 那条路；换官方直连也没用（要 AK/SK 签名）；但 2026-12-24 起 1017 实发 200，旧的 12-15 结论过时 | internals 模型 |
 | 8 | 模型名后面多出空白 / 匹配不上 | 上游 `model_name` 带**尾部换行**（`"kimi-k3\n"`），必须 `trim` | internals 模型 |
 | 9 | 额度条数字不对、或把试用额度当成永久额度 | 额度分**三桶**；`.trial` 后缀桶不带到期时间（不猜、照实显示）；已过期桶标 `aside: true` 收进折叠区 | internals 额度分桶 |
 | 10 | 额度查询一失败，整张卡片空白 | 查询失败**不吞**：带原因抛出，由调用方显示；静默变 0 会被当成空号排到队首 | internals 额度分桶 |
@@ -71,6 +69,9 @@ curl -s "https://usemagpie.ai/api/latest?channel=stable" | grep -o '"version":"[
 | 21 | Responses API 的调用方（Codex 等）发来 `tool_choice: {type:"function",function:{name}}`，码道整轮 400 `InferHub.001001005.400`，还被映射成 502 触发 failover、一次等 1~3 分钟 | 码道 chat 路由**只收字符串形式**的 `tool_choice`；对象形式在 5 个模型上一致被拒。`sanitizeUnsupportedParams()` 把它折成 `"required"`（唯一既被接受、又保住「必须调工具」语义的值：`"auto"` 会不调工具），对象 `function_call` 直接丢弃（上游静默忽略）。转换必须在 `shortenToolNames()` 之后 | CHANGELOG 0.3.7 · `src/codearts/index.mjs` · issue #61 |
 | 22 | 续期成功、日志也没有报错，但下一次 `auth.refresh` 还是 `STS5.1806`，只能重新登录 | `client.auth.set` 只认 OpenCode SDK 的形状 **`{ path: { id }, body }`**：`host.js` 的 `makeClient` 用 `opts?.path?.id ?? opts?.id ?? opts?.providerID` 取 key，取不到就**什么都不存、照样回 `{ data: true }`** —— 不抛错、不记日志。扁平 `auth.set({type,access,…})` 等于没存。另：它是 async，失败要 `.catch`，否则 try/catch 拦不住 | CHANGELOG 0.3.8 · `index.mjs` · PR #63 |
 | 23 | 写大文件那一步固定失败：`connection lost mid-reply (ECONNRESET)`，上游状态却是 200、`out=0`、没有 `finish_reason`；从最后一块数据到报错间隔稳定在约 60 s | GLM-5.x 把 `delta.tool_calls` **整段缓冲**到生成完才发，期间连接上一个字节都没有 ⇒ 撞网关约 60 s 空闲超时。`sanitizeUnsupportedParams()` 在**有 tools 且调用方没指定**时加 `tool_stream: true`：实测 600 行最大静默 43.3 s → 1.0 s（67 → 3630 块），整轮还更快。无 tools 不加；调用方设 `false` 不覆盖 | CHANGELOG 0.3.9 · `src/codearts/index.mjs` · issue #54 |
+| 24 | OfficeAce 对话频频 429 `ModelArts.81101`「rate limit 1 per minute」，换账号/等 60 秒都没用 | **别把它当限流**：先看请求体发出去的 `model`。旧裸 id `deepseek-v4.1-flash` 上游一律 429；真 id `deepseek-v4.1-flash-1017` 才 200。`api.id` 必须直接是 1017（`API_MODEL_IDS` 只把旧裸 id 作别名映射到 1017），旧探测结论「1017 必 404」过时 | CHANGELOG r14 · `src/constants.mjs` · `src/models.mjs` |
+| 25 | OfficeAce 某个模型选中就报错：401 `ModelArts.81003`（0731）或 404 `ModelArts.81009`（glm-5.1 等），被误当登录失效 | 先看错误文案/响应头 `x-magpie-error-model` 是哪个 id。静态表只留 2026-12-24 实发 200 的 5 个；`UNAVAILABLE_IDS` 列了 404/401 的 16 个 id；81003/81009 归 `model_unavailable`，不续期不标登录失效。模型表结论要按当前账号实发重核，过时的要删 | CHANGELOG r15 · `src/chat.mjs` · `src/models.mjs` |
+| 26 | 新模型判断出错：拿本账号的 403 `ModelArts.81004` 当「上游没有」，或 404 `ModelArts.81009` 当「不能加」 | 注册表 `status=disabled` + 403 81004 = 该账号预置服务未开通，不代表上游没有（华为云 MaaS 模型列表 2026-12-23 已收录 `deepseek-v4.1-flash-1214`）；404 81009 才是注册表没有（`kimi-k3.2-flash`）。别按单个账号一刀切：公开规格写 `LIVE_ONLY_MODEL_SPECS` + `CATALOG_ENABLED_NO_RATE_IDS`（账号目录启用即列），不因本账号没权限而缺；`glm-5.4` 实发 200 但清单没收 → `VERIFIED_NO_RATE_IDS` 例外列出、不写倍率；上游注册表没有的模型不编进表（`kimi-k3.2-flash` 404 `ModelArts.81009`，r16 `PINNED_MODEL_IDS` 钉入已在 r17 撤回）；模型身份按现场指纹定（模型实验室 1.1.5：`kimi-k3.1-pro-highspeed` 判 `kimi-k3.1-pro` 52.2% → 公开 id `kimi-k3.1-pro`、显示名 `Kimi K3.1 Pro`，`api.id` 保留 raw id，旧 id 作别名） | CHANGELOG r16/r17 · `src/constants.mjs` · `src/models.mjs` |
 
 ---
 

@@ -8,7 +8,7 @@
 
 | 项 | 值 |
 |---|---|
-| 仓库 | `magpie-officeace` |
+| 仓库 | `magpie-officeace-plus` |
 | 包内 name | `OfficeAce`（npm：`officeace-auth`） |
 | 当前版本 | `0.1.14` |
 | provider id | `officeace` |
@@ -29,7 +29,7 @@ officeace → accountId = "138****8000"        ← 手机号
 codearts  → accountId = "iam::fedcba98…:user:hw000000000000000"   ← URN（合规）
 ```
 
-按 `magpie-community/plugins#483` 的裁定（yetone 原文）：
+按 `magpie-community/plugins#483` 的裁定（原文）：
 
 > **`accountId` is the account's identity in magpie, not only its name, so it must stay what 0.x stored.**
 
@@ -44,7 +44,7 @@ after:  AccountNameOf(138****8000)=""               gateway-key id 1111111111111
 
 ## 三、待决（2026-10-30 主人裁定）
 
-**等 `yetone/magpie#4416` 的回复再决定。**
+**等 `magpie#4416` 的回复再决定。**
 
 该 issue 提议：供应商设置页的账号列表改渲染 `usage().user`（卡片已经在渲染它），`accountId` 继续当身份键。若 magpie 那边愿意改，officeace 就不必二选一。
 

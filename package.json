@@ -1,6 +1,6 @@
 {
-  "name": "magpie-officeace",
-  "version": "0.3.10",
+  "name": "magpie-officeace-plus",
+  "version": "0.3.13",
   "description": "Huawei Cloud for magpie: OfficeAce (果办) and CodeArts (码道) in one package — OAuth sign-in, live models, credit windows, daily check-in, and safe-by-default options.",
   "type": "module",
   "main": "./index.mjs",
@@ -48,12 +48,12 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/Johorion/magpie-officeace.git"
+    "url": "git+https://github.com/Johorion/magpie-officeace-plus.git"
   },
   "bugs": {
-    "url": "https://github.com/Johorion/magpie-officeace/issues"
+    "url": "https://github.com/Johorion/magpie-officeace-plus/issues"
   },
-  "homepage": "https://github.com/Johorion/magpie-officeace#readme",
+  "homepage": "https://github.com/Johorion/magpie-officeace-plus#readme",
   "engines": {
     "node": "^22.19.0 || >=24.0.0"
   },
@@ -66,5 +66,5 @@
       "en": "Huawei Cloud in one package: CodeArts and OfficeAce — OAuth sign-in, live models, credit windows, daily check-in and opt-in CodeArts invitations."
     }
   },
-  "author": "johorion"
+  "author": "Johorion"
 }

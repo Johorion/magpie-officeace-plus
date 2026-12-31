@@ -6,7 +6,7 @@ import os from "node:os"
 import path from "node:path"
 
 import { CodeArtsAuthPlugin, _internal as x } from "../src/codearts/index.mjs"
-import { chatFetch } from "../src/chat.mjs"
+import { chatFetch, rateLimitWindowMsOf } from "../src/chat.mjs"
 
 const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "codearts-r3-"))
 process.env.MAGPIE_CODEARTS_RECORDS = path.join(scratch, "records.json")
@@ -700,6 +700,106 @@ test("OfficeAce chat：缺 Retry-After 默认冷却 60 秒，连续 429 翻倍�
     const c = await run()
     assert.equal(c.headers.get("retry-after"), "240")
     assert.equal(calls, 3)
+  } finally {
+    globalThis.fetch = realFetch
+  }
+})
+
+test("OfficeAce chat：ModelArts.81101 无 Retry-After 按报文窗口冷却 60 秒，文案简短不重复", async () => {
+  const realFetch = globalThis.fetch
+  const cred = { appKey: "ml81101-key", appSecret: "ml81101-secret", maasBaseUrl: "https://ml81101.example.test" }
+  const init = { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ model: "officeace/deepseek-v4.1-flash-1017", messages: [] }) }
+  const upstream = {
+    error: {
+      code: "ModelArts.81101",
+      message: "The rate limit 1 per minute has been exceeded, or requests have been sent too frequently within a short period.",
+      param: null,
+      type: "TooManyRequests",
+    },
+    error_code: "ModelArts.81101",
+    error_msg: "The rate limit 1 per minute has been exceeded",
+  }
+  let calls = 0
+  globalThis.fetch = async () => {
+    calls += 1
+    return new Response(JSON.stringify(upstream), { status: 429, headers: { "content-type": "application/json" } })
+  }
+  const clock = 1_800_000_000_000
+  try {
+    assert.equal(rateLimitWindowMsOf(upstream.error.message), 60_000)
+    assert.equal(rateLimitWindowMsOf("rate limit 2 per second"), 1_000)
+    assert.equal(rateLimitWindowMsOf("no window here"), undefined)
+    const res = await chatFetch({ input: "https://ml81101.example.test/v2/chat/completions", init, credential: cred, now: () => clock })
+    assert.equal(res.status, 429)
+    assert.equal(res.headers.get("retry-after"), "60", "报文窗口 1 per minute → 冷却 60 秒")
+    assert.equal(res.headers.get("x-magpie-error-category"), "rate_limited")
+    const body = await res.json()
+    const msg = body.error.message
+    assert.match(msg, /ModelArts\.81101/)
+    assert.match(msg, /限流/)
+    assert.equal((msg.match(/限流/g) ?? []).length, 1, "中文提示只出现一次，不与 diagnose 重复")
+    assert.ok(msg.length < 420, `文案应简短，实际 ${msg.length} 字`)
+    assert.ok(!/被限流，稍后重试或换账号/.test(msg), "不再拼旧 diagnose 长句")
+    const hint = decodeURIComponent(res.headers.get("x-magpie-error-hint") ?? "")
+    assert.match(hint, /60 秒/)
+    assert.equal(calls, 1)
+    const blocked = await chatFetch({ input: "https://ml81101.example.test/v2/chat/completions", init, credential: cred, now: () => clock })
+    assert.equal(blocked.status, 429)
+    assert.equal(blocked.headers.get("retry-after"), "60")
+    assert.match((await blocked.json()).error.message, /冷却/)
+    assert.equal(calls, 1, "冷却期内不再请求上游")
+  } finally {
+    globalThis.fetch = realFetch
+  }
+})
+
+test("OfficeAce chat：ModelArts.81003（401）与 81009（404）是模型不可用，不续期、不标登录失效、文案带出模型 id", async () => {
+  const realFetch = globalThis.fetch
+  try {
+    // 81003：模型不存在或账号无权，上游回 401 —— 走 chatFetch 的续期分支之前就应识别，不消费 refresh token
+    let renewCalls = 0
+    let seenModel = ""
+    let calls = 0
+    globalThis.fetch = async (url, init) => {
+      calls += 1
+      seenModel = JSON.parse(String(init.body)).model
+      return new Response(
+        JSON.stringify({ error: { code: "ModelArts.81003", message: "The model does not exist or you do not have access to it.", type: "invalid_request_error" }, error_code: "ModelArts.81003" }),
+        { status: 401, headers: { "content-type": "application/json" } },
+      )
+    }
+    const cred = { appKey: "ml81003-key", appSecret: "ml81003-secret", maasBaseUrl: "https://ml81003.example.test" }
+    const init = { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ model: "officeace/deepseek-v4-flash-0731", messages: [] }) }
+    const res = await chatFetch({ input: "https://ml81003.example.test/v2/chat/completions", init, credential: cred, renew: async () => { renewCalls += 1; return cred } })
+    assert.equal(res.status, 401)
+    assert.equal(calls, 1, "不重发")
+    assert.equal(renewCalls, 0, "模型级 401 不续期、不消费 refresh token")
+    assert.equal(res.headers.get("x-magpie-sign-in"), "kept", "不标登录失效")
+    assert.equal(res.headers.get("x-magpie-error-category"), "model_unavailable")
+    assert.equal(res.headers.get("x-magpie-error-model"), "deepseek-v4-flash-0731")
+    const body = await res.json()
+    assert.match(body.error.message, /模型 deepseek-v4-flash-0731/)
+    assert.match(body.error.message, /ModelArts\.81003/)
+    assert.match(body.error.message, /模型不可用/)
+    assert.equal(body.error.credential_rejected, false)
+    assert.equal(body.error.model, "deepseek-v4-flash-0731")
+    assert.equal(seenModel, "deepseek-v4-flash-0731")
+
+    // 81009：模型名不存在，上游回 404；旧裸 id 别名请求应显示实际发往上游的 1017
+    globalThis.fetch = async () => new Response(
+      JSON.stringify({ error: { code: "ModelArts.81009", message: "The model specified by the model parameter in the request does not exist.", type: "NotFound" }, error_code: "ModelArts.81009" }),
+      { status: 404, headers: { "content-type": "application/json" } },
+    )
+    const cred2 = { appKey: "ml81009-key", appSecret: "ml81009-secret", maasBaseUrl: "https://ml81009.example.test" }
+    const init2 = { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ model: "officeace/deepseek-v4.1-flash", messages: [] }) }
+    const res2 = await chatFetch({ input: "https://ml81009.example.test/v2/chat/completions", init: init2, credential: cred2 })
+    assert.equal(res2.status, 404)
+    assert.equal(res2.headers.get("x-magpie-error-category"), "model_unavailable")
+    assert.equal(res2.headers.get("x-magpie-error-model"), "deepseek-v4.1-flash-1017", "报错带出的是实际发往上游的 id")
+    const body2 = await res2.json()
+    assert.match(body2.error.message, /模型 deepseek-v4\.1-flash-1017/)
+    assert.match(body2.error.message, /ModelArts\.81009/)
+    assert.equal(body2.error.model, "deepseek-v4.1-flash-1017")
   } finally {
     globalThis.fetch = realFetch
   }

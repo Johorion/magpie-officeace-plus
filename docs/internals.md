@@ -5,13 +5,13 @@
 > 这里放的是：协议事实、为什么这么上报、怎么验证、哪些地方故意不做。
 > 每条都尽量带「实测判据」—— 不是推测。
 >
-> 私人仓库，仅限受邀成员使用；非官方插件，与华为云 / OfficeAce / CodeArts 没有隶属或合作关系。
+> 独立分支的非官方插件，与华为云 / OfficeAce / CodeArts 没有隶属或合作关系。
 
 OfficeAce（华为云 AgentArts / MaaS）做成 magpie 供应商插件：华为云 OAuth（PKCE + DPoP）
 登录、实时模型目录与消费倍率、订阅积分分桶、每日签到，以及 Bearer → Basic 的请求接管。
 
 ```
-github:MYCF711/magpie-officeace (OfficeAce 0.1.7)  on
+github:Johorion/magpie-officeace-plus (OfficeAce 0.1.7)  on
   officeace (OfficeAce, 7 models)  signed in as <账号>
 ```
 
@@ -173,32 +173,37 @@ UA 一律在签名算完之后 `set` 进去 —— 这样 `SignedHeaders` 与线
 
 ---
 
-## 模型：26 / 9 / 7
+## 模型：26 / 9 / 7（2026-10-26）；28 / 12 / 8（2026-12-24 实发）；28 / 12 / 8（2026-12-27 实发，含 1 个无倍率例外）
 
 三个数字，别混：
 
-| 来源 | 含义 | 实测（2026-10-26） |
-|---|---|---|
-| `GET {maas}/v2/models` | **注册表** —— 连测试版和没开通的一起列 | 26 条 |
-| `GET {SUB}/v1/model-token-rates` | **计费清单** —— 真会扣积分的 | 9 条 |
-| magpie 实际显示 | 交集，再剔掉已知必 404 的 | **7 条** |
+| 来源 | 含义 | 实测（2026-10-26） | 实测（2026-12-24） |
+|---|---|---|---|
+| `GET {maas}/v2/models` | **注册表** —— 连测试版和没开通的一起列 | 26 条（2 条 disabled） | 28 条（2 条 disabled） |
+| `GET {SUB}/v1/model-token-rates` | **计费清单** —— 真会扣积分的 | 9 条 | 12 条 |
+| magpie 实际显示 | 交集，再剔掉已知调不通的；2026-12-27 起外加无倍率例外 `glm-5.4` | **7 条** | **7 条**交集（`kimi-k3.1-pro-highspeed`、`kimi-k3`、`glm-5.2`、`glm-5.3`、`deepseek-v4.1-flash-1017`、`openpangu-2.1-pro`、`glm-5.3-flash`）；2026-12-27 加 `glm-5.4`（实发 200、计费清单未收录）→ **8 条**（其中 `kimi-k3.1-pro-highspeed` 是上游 raw id，公开 id 按现场指纹为 `kimi-k3.1-pro`） |
 
-⚠ 直接拿注册表会给出 26 个，其中 19 个选不了 —— **比少给更糟**：
+⚠ 直接拿注册表会给出 26/28 个，其中 19/20 个选不了 —— **比少给更糟**：
 失败发生在对话时，而不是在选择时。OfficeAce 桌面端自己也只显示计费清单里的。
 
-倍率表里另有 2 个 id（`glm-5`、`deepseek-v3.2`）不在注册表里，故不进 7 条。
+倍率表里另有 2 个 id（`glm-5`、`deepseek-v3.2`）不在注册表里，故不进交集（2026-12-27 实发均 404 `ModelArts.81009`）。
+2026-12-24 实测的交集里 `deepseek-v4-flash-0731` 与 `glm-5.1` 已调不通（401/404），`UNAVAILABLE_IDS` 会拦掉。
+2026-12-27：`glm-5.4` / `GLM-5.4` 实发 200（12-16 时还是 403 `ModelArts.81004`），但计费清单还没收录 —— 走 `VERIFIED_NO_RATE_IDS` 例外列出、不写倍率；`deepseek-v4.1-flash-0930` 也 200 但回显旧裸 id `deepseek-v4.1-flash`（1017 系旧别名），仍不进列表。
 
 ### 能力字段：只写有真实来源的值
 
 上游目录**通常只有 id 和 name，没有能力元数据**（`src/api.mjs` 的注释）。
-OfficeAce 的 7 个已知模型在 `src/constants.mjs` 的 `FALLBACK_MODELS` 里带公开上下文规格
-（与 magpie 模型库同源）：`glm-5.1` 202,752，`deepseek-v4.1-flash` / `kimi-k3` 1,048,576，
-其余 1,000,000；目录条目带真实 `context_length` / `max_input_tokens` / `max_tokens` 时以目录为准。
+OfficeAce 的 8 个已知模型（2026-12-27 实发可用）在 `src/constants.mjs` 的 `FALLBACK_MODELS` 里带公开上下文规格
+（与 magpie 模型库同源）：`deepseek-v4.1-flash-1017` / `kimi-k3` / `kimi-k3.1-pro-highspeed` 1,048,576（归一为 1,000,000），
+`openpangu-2.1-pro` 524,288（带 `524K` tag），其余 1,000,000；`deepseek-v4.1-flash-1214` 的规格在 `LIVE_ONLY_MODEL_SPECS`（1,048,576 归一为 1,000,000，账号目录启用时用）；目录条目带真实 `context_length` / `max_input_tokens` / `max_tokens` 时以目录为准。
+2026-12-24 实发核对把 `glm-5.1`（404 `ModelArts.81009`）与 `deepseek-v4-flash-0731`（401 `ModelArts.81003`）移出静态表并列入 `UNAVAILABLE_IDS`。
+2026-12-27 补 `kimi-k3.1-pro-highspeed`（此前没写上下文，被宿主模型库补成 1,048,576 导致前端显示 1.0M）与 `openpangu-2.1-pro`（显示名从小写原始 id 规整为 `OpenPangu-2.1-Pro`），并加入 `glm-5.4`（目录两行 `glm-5.4` / `GLM-5.4` 都 200，公开 id 统一 `glm-5.4`）。
+2026-12-27 现场改名：模型实验室 1.1.5 指纹（run `aa37b105-5c75-461d-8b39-2af143209c9e`，3/3 样本有效，scored）判 `kimi-k3.1-pro` 52.2%（第二名 `swe-2.1` 34.3%；12-23 的旧指纹 `swe-2.1` 79% 不再作为依据）→ 公开 id `kimi-k3.1-pro`、显示名 `Kimi K3.1 Pro`、`api.id` 保留上游 raw id `kimi-k3.1-pro-highspeed`，旧 id 继续可请求、回显归一 `kimi-k3.1-pro`。`kimi-k3.2-flash` 上游注册表没有（404 `ModelArts.81009`）→ 不进表（r16 钉入撤回）。
 `src/model-limits.mjs` 统一归一后写 `limit`：>= 1,000,000 写 1,000,000，< 1,000,000 保留真实值并带 K tag；
 未知模型不写 limit/tag；输出上限不写，不猜 128K。版本对齐（红线五件套）：公开 id `deepseek-v4.1-flash-1017`
-带真实日期版本（2026-12-15 模型实验室指纹判定 1017，概率 87.9%）；`api.id` 保留上游 raw id `deepseek-v4.1-flash`；
-旧 id `deepseek-v4.1-flash` 继续作请求别名；转发前映射回 raw id；2xx JSON/SSE 的 `model` 归一到请求公开 id；
-显示名 `DeepSeek V4.1 Flash 1017` 不带厂商前缀。`deepseek-v4-flash-0731` 显示名 `DeepSeek-V4-Flash-0731`。映射表在
+带真实日期版本（2026-12-15 模型实验室指纹判定 1017，概率 87.9%）；`api.id` 直接是上游真 id `deepseek-v4.1-flash-1017`
+（旧裸 id `deepseek-v4.1-flash` 上游回 429 `ModelArts.81101`，只作请求别名，转发前映射到 1017）；2xx JSON/SSE 的 `model` 归一到请求公开 id；
+显示名不带厂商前缀，`PUBLIC_MODEL_IDS` 覆盖全部 9 个公开 id 的显示名（`DeepSeek V4.1 Flash 1017`、`Kimi K3.1 Pro`、`Kimi K3`、`GLM-5.4`、`GLM-5.2`、`GLM-5.3`、`GLM-5.3-Flash`、`OpenPangu-2.1-Pro`、`DeepSeek V4.1 Flash 1214`）。映射表在
 `src/constants.mjs` 的 `PUBLIC_MODEL_IDS` / `API_MODEL_IDS`，函数在 `src/models.mjs` 的 `publicModelIdOf` /
 `apiModelIdOf`。工具调用与推理链是实测支撑的声明，仍按 `toolcall: true` / `reasoning: true` 写。
 
@@ -214,13 +219,15 @@ OfficeAce 每个模型条目同时写顶层 `tool_call` / `toolcall` / `attachme
 |---|---|---|---|
 | `glm-5.3-flash` | 文本、图片 | `low` / `high` / `max`（不可关） | 智谱 GLM-5.3-Flash 官方文档（OfficeAce 网关未逐项实测） |
 | `deepseek-v4.1-flash-1017` | 文本、图片 | `none` / `low` / `high` / `max`（默认 `high`） | 华为云 MaaS 模型列表 + OpenAI 兼容接口（2026-12-15） |
-| `deepseek-v4-flash-0731` | 文本 | 无强度档 | 华为云 MaaS 模型列表（只声明深度思考开关） |
-| `glm-5.1` | 文本 | 无强度档 | 华为云 MaaS 模型列表（只声明深度思考开关） |
 | `glm-5.2` | 文本 | `none` / `high` / `max`（默认 `max`） | 华为云 MaaS 接口文档；`low`/`medium`→`high`、`xhigh`→`max`，不重复列别名 |
 | `glm-5.3` | 文本 | `low` / `high` / `max`（不可关） | 华为云 MaaS 接口文档 |
 | `kimi-k3` | 文本、图片 | `low` / `high` / `max`（不可关） | 月之暗面 Kimi K3 官方参数（OfficeAce 网关未逐项实测） |
+| `kimi-k3.1-pro`（raw `kimi-k3.1-pro-highspeed`） | 文本 | 未声明（不编档位） | 2026-12-27 实发 200（非流式+流式）；模型实验室 1.1.5 现场指纹判 `kimi-k3.1-pro`（52.2%，scored）；没有官方档位证据 |
+| `openpangu-2.1-pro` | 文本 | 未声明（不编档位） | 2026-12-27 实发 200（非流式+流式）；华为云 MaaS 模型列表（2026-12-23）写深度思考（可开关），没给 API 档位值 |
+| `glm-5.4` | 文本、图片 | 未声明（不编档位） | 2026-12-27 实发 200（非流式+流式）；华为云 MaaS 模型列表（2026-12-23）写图像理解、深度思考（不可关闭），没给 API 档位值 |
+| `deepseek-v4.1-flash-1214` | 文本、图片 | `none` / `low` / `high` / `max`（默认 `high`） | 华为云 MaaS 模型列表 + OpenAI 兼容接口（2026-12-23，同 1017）；账号目录启用时列出（`LIVE_ONLY_MODEL_SPECS` + `CATALOG_ENABLED_NO_RATE_IDS`），本账号 `status=disabled` 列不出 |
 
-`src/models.mjs` 的 `officeAceModelCapabilitiesOf` 按 raw id 查 `FALLBACK_MODELS`，live/static 共用。
+`src/models.mjs` 的 `officeAceModelCapabilitiesOf` 按 raw id 查 `FALLBACK_MODELS`（已知但不在静态表的 `deepseek-v4.1-flash-1214` 查 `LIVE_ONLY_MODEL_SPECS`），live/static 共用。
 `src/chat.mjs` 的 `stripPrefix` 把请求体 `reasoning_effort` / `reasoningEffort` / `reasoning.effort` 与
 `X-Magpie-Effort` / `X-Magpie-Reasoning-Effort` 头统一成顶层 `reasoning_effort`；已知无档位模型清掉该字段；
 未知模型原样透传。官方规格未在 OfficeAce 网关逐个请求验证，错误或拒绝按现有脱敏链路返回。
@@ -253,15 +260,27 @@ CodeArts 全部非 `-vl` 模型按纯文本声明（`attachment:false`、`modali
 
 | id | 注册表 | 计费清单 | chat 实测 |
 |---|---|---|---|
-| `deepseek-v4.1-flash-1017` | ✅ | ❌ | **404 `ModelArts.81009 Invalid model`**（上游 raw id） |
-| `deepseek-v4.1-flash-bnt` | ✅ | ❌ | **404 同上** |
-| `deepseek-v4-pro` | ✅ | ❌ | **404 同上** |
+| `deepseek-v4.1-flash-1017` | ✅ | ✅ | **200**（2026-12-24 实发；上游真 id，正常计费） |
+| `deepseek-v4.1-flash-bnt` | ✅ | ❌ | **404 `ModelArts.81009`** |
+| `deepseek-v4-pro` | ✅ | ❌ | **404 `ModelArts.81009`** |
+| `deepseek-v4-flash-0731` | ✅ | ✅ | **401 `ModelArts.81003`**（模型不存在或账号无权） |
+| `glm-5.1` | ❌ | ✅ | **404 `ModelArts.81009`** |
+| `glm-5.2-router` / `glm-5.3-router` / `glm-5.2-a3` / `glm-5.2-harmony` | ✅ | ❌ | 404 `ModelArts.81009` |
+| `kimi-k3-test-1009` / `kimi-k3.1-pro` / `kimi-k3-1019` | ✅ | ❌ | 404 `ModelArts.81009` |
+| `qwen3-32b` / `deepseek-v4.1-flash-qianfan` / `deepseek-v4.1-flash-1017-host` / `deepseek-v4-flash` / `glm-5.3-test` | ✅ | ❌ | 404 `ModelArts.81009` |
 | `deepseek-v4.1-flash-0930` | ✅ | ❌ | 200，但回显 `model="deepseek-v4.1-flash"`（别名）|
+| `glm-5.4` / `GLM-5.4` | ✅ | ❌ | **200**（2026-12-27 实发；走 `VERIFIED_NO_RATE_IDS` 例外列出，不写倍率） |
+| `deepseek-v4.1-flash-1214` | ✅（disabled） | ❌ | **403 `ModelArts.81004`**（模型服务未开通） |
+| `glm.5.2-arkts-spark` | ✅（disabled） | ❌ | **403 `ModelArts.81004`**（模型服务未开通） |
 
-名单见 `src/models.mjs` 的 `UNAVAILABLE_IDS`，**任何情况下都不列出**。
+名单见 `src/models.mjs` 的 `UNAVAILABLE_IDS`，**任何情况下都不列出**（2026-12-24 逐个实发核对）。2026-12-27 复测结果一致；
+另测 `kimi-k3.2-flash`（及 `kimi-k3.2` / `kimi-k3.2-pro` / `kimi-k3.1-flash` / `kimi-k3-flash`）：不在注册表，404 `ModelArts.81009` → 不进表（r16 的 `PINNED_MODEL_IDS` 钉入已在 r17 撤回）。
+`deepseek-v4.1-flash-1214` 在注册表里但 `status=disabled`，调用回 403 81004「模型服务未开通」（`isExplicitlyDisabledModel` 已先把它过滤掉）。
+公开资料对照（2026-12-27）：华为云 MaaS 模型列表与发布公告（2026-12-23）已收录 `deepseek-v4.1-flash-1214`（西南-贵阳一，预置服务，1M/384K/深度思考可开关/图像理解），规格写进 `LIVE_ONLY_MODEL_SPECS`，账号目录启用即列出（`CATALOG_ENABLED_NO_RATE_IDS`，免倍率白名单，不按本账号未开通一刀切）；华为云官方文档没有 `kimi-k3.2-flash`（月之暗面 Kimi 的模型，只在 Kimi 官方与第三方聚合平台出现），上游没有就不列（2026-12-27 实发 404 `ModelArts.81009`）。
 
-⚠ 1017 带 `maas_type: benefit` 头重试**仍然 404** —— 别照抄 CodeArts 那条
-「0731 缺 benefit 头」的经验，两家不是一个网关。
+⚠ 旧裸 id `deepseek-v4.1-flash` 2026-12-24 实发一律回 429 `ModelArts.81101`（`The rate limit 1 per minute has been exceeded`），
+上游真 id `deepseek-v4.1-flash-1017` 才正常 200（plain/流式/带 tools/思考档连发均 200）。旧注释「1017 必 404」是 12-15 的探测结论，已过时；
+插件请求侧用 `API_MODEL_IDS` 把旧裸 id 映射到 1017。
 ⚠ 换官方直连 `api.modelarts-maas.com` 也救不了：那台要 AK/SK 签名，
 Basic 凭据回 `400 ModelArts.81002`。
 
@@ -351,6 +370,20 @@ A 账号的计费清单、`keepStale` 旧表都不会被 B 账号复用；失败
 相邻同 role 的消息用 `\n\n` 拼接（内容是多模态 parts 时拼 parts），`tool` 消息与带
 `tool_calls` / `function_call` 的 assistant **永不合并** —— 它们靠 `tool_call_id` 配对，
 拆开就成孤儿。合并是**无损**的：调用方说的每个字都还在，变的只是它被读成几个轮次。
+
+### 工具历史：非 GLM 模型不认原生 `tool_calls`（2026-12-30 实测）
+
+码道 `/api/v1` 上同一段成对历史（assistant `tool_calls` + role `tool` 回复）按模型不同：
+`glm-5.3` / `glm-5.4` 回 200；`deepseek-v4.1-flash-1017` 回 400 `InferHub.ModelArts.81001.400`
+`Invalid messages at index N. Messages with role 'tool' must be a response to a preceding
+message with 'tool_calls'`（单对也 400）；`kimi-k3.1-pro` 回 400 `Invalid request: tool_call_id
+is not found`。把调用写进 assistant 正文（`<tool_call>{"name":…,"arguments":…}</tool_call>`，
+模型自己输出的形状）、去掉 `tool_calls` 字段后，tool 回复若还留 role `tool`，网关仍回同一句
+400（role `tool` 只认紧跟在带原生 `tool_calls` 的 assistant 之后）；tool 回复转成 user 文本
+（与后一条 user 消息合并）后 deepseek 与 kimi 都 200，且模型读得到结果（单调用、并行两调用
+都测）。⇒ `textualizeToolCallsForModel`：非 GLM 模型把 assistant 的 `tool_calls` 折成文本、
+把 role `tool` 回复改成 role `user`（去掉 `tool_call_id` / `name`），GLM 保持原生。
+officeace 网关三款模型都收原生形状，不折。
 
 为什么容易踩：每轮重注入上下文的 agent（DSH 就是）第一轮之后就是
 `developer + user(系统提醒) + user(用户输入)` 的形状，第二条 user 必然相邻。
@@ -499,7 +532,7 @@ m quota
 ```
 注册表目录    ✅ 26 条
 计费清单      ✅ 9 条
-实际显示      ✅ 7 个
+实际显示      ✅ 7 个（2026-12-24：注册表 28、计费 12、实际 8，其中 1 个已 401 被拦）
 积分分桶      ✅ plan 个人体验版，3 个窗口
 签到          ✅ claimed +100（重复调用返回 claimed +0 —— 今天已领取，不重复记账）
 倍率          ✅ 9 条，与界面显示同源
@@ -553,13 +586,14 @@ m quota
   日期别名如 `deepseek-v4-flash` vs `deepseek-v4-flash-0731`）一律改写为请求的公开模型 id，
   不泄漏 raw id；只有上游/请求值缺失时返回 `null`。流式每个事件、折叠 JSON 与
   `completionFromChunks` 共用该规则；流式事件缺 `model` 时，带 `choices` 的事件也补请求 id。
-- OfficeAce `chatFetch` 在 `stripPrefix` 之前捕获请求的公开模型 id；`stripPrefix` 把公开 id / 旧别名 / 带前缀值映射回上游 raw id；`echoModelTargetOf` 把旧别名与 raw id 归一到请求的公开 id（`officeace/deepseek-v4.1-flash` 与 raw `deepseek-v4.1-flash` 都回显 `officeace/deepseek-v4.1-flash-1017`）。成功 JSON 与 SSE（逐事件、
+- OfficeAce `chatFetch` 在 `stripPrefix` 之前捕获请求的公开模型 id；`stripPrefix` 把公开 id / 旧别名 / 带前缀值映射为上游真 id（旧别名 `deepseek-v4.1-flash` → `deepseek-v4.1-flash-1017`）；`echoModelTargetOf` 把旧别名与 raw id 归一到请求的公开 id（`officeace/deepseek-v4.1-flash` 与 `deepseek-v4.1-flash-1017` 都回显 `officeace/deepseek-v4.1-flash-1017`）。成功 JSON 与 SSE（逐事件、
   跨 chunk、多行 data、CRLF）统一改写为公开 id，并删除旧的 `content-length` / `content-encoding`；
   错误响应保持原样。
 - `normalizeSseStream`：逐行跨 chunk 解析，未改动事件逐字节保留 LF/CRLF/空行；多行 `data:` 按 SSE 规范用 `\n`
   拼接后解析并重发单行；改写 model 或折叠多行 data 时只重写 data 行，同块的 `event:` / `id:` / `retry:` / 注释行按原顺序与行尾保留；`[DONE]` 完整后立即取消上游 reader，不再读取后续事件；上游 EOF 未发 `[DONE]` 且有数据时补齐。
 - `doubleWriteReasoning`：非空 `reasoning_content` 与 `reasoning` 同时写；折叠 message 同样双写。
 - `parseSseEvents` 同步支持多行 `data:`。
+- 内容拒绝：流式转发在 `normalizeSseStream` 之后接 `stopOnContentRefusalStream`，遇到 `InferHub.ModelArts.81011.403`（或短码 `81011`）的非 choices 事件即改为发出 `content_filter` 错误帧 + `finish_reason: "content_filter"` stop 帧 + `[DONE]`，取消上游 reader 并关闭流；`foldAnswer`、首包 `classifyHead`、非 2xx 路径同码统一返回 400 `error.type: "content_filter"` 与 `x-magpie-error-category: content_filtered`。OfficeAce `rewriteSseModel` 行为相同。
 - 首包用 `fetchWithFirstByteTimeout`（Promise.race + AbortController，调用方 abort 仍为 AbortError），响应体用
   `withIdleTimeoutResponse` 包一层空闲超时计时。重试只发生在响应交给调用方之前（`handedOver` 之后不再重试）。
 
@@ -567,8 +601,10 @@ m quota
 
 - `Retry-After`：`retryAfterMsOf` 支持 delta-seconds 与 HTTP-date；非队列 429 原样保留正文，响应头带
   `retry-after`（统一秒数）、`x-magpie-error-category: rate_limited` 与 percent-encode 的 `x-magpie-error-hint`，
-  并按账号记冷却。OfficeAce `chatFetch` 默认冷却 60 秒；10 分钟内连续 429 按次数翻倍（60/120/240/…，上限 30 分钟），
-  冷却表只由时间过期，并发的成功响应不会删除刚写入的冷却；提示写明等待秒数与「可先切换到其他模型」。
+  并按账号记冷却。OfficeAce `chatFetch` 冷却时长取 `Retry-After`，没有则取上游报文窗口（`rateLimitWindowMsOf`：`1 per minute` → 60 秒），都没有默认 60 秒；10 分钟内连续 429 按次数翻倍（60/120/240/…，上限 30 分钟），
+  冷却表只由时间过期，并发的成功响应不会删除刚写入的冷却；`x-magpie-error-hint` 写明等待秒数与「可先切换到其他模型」。
+  非 2xx 的 `error.message` = `返回 HTTP <状态>（模型 <上游模型 id>）：上游 code: message 单行摘要`（`errorExcerptOf`，脱敏、截断 200 字、按词边界）+ 一条中文提示（有分类 hint 用 hint，否则用 `diagnose`），响应头 `x-magpie-error-model` 与 `error.model` 带出实际发往上游的模型 id，不再把两条中文句子重复拼接。
+- OfficeAce 模型级错误码：`ModelArts.81003`（HTTP 401，模型不存在或账号无权）与 `ModelArts.81009`（HTTP 404，模型名不存在）归 `model_unavailable`；不续期、不算 `credential_rejected`，401/403 时带 `x-magpie-sign-in: kept`（不标登录失效），文案 `模型不可用：这个模型 id 上游不存在或当前账号无权访问；请换一个模型，重新登录解决不了。`。
 - 402 / 403（风控 / 内容过滤 / 权限）/ 404 / 5xx / Timeout / Abort：`hintForFailure` 给分类与中文 hint；
   403/404/5xx 保持上游正文原样（403 仍带 `X-Magpie-Sign-In: expired`），hint 走响应头；402/超时/冷却为构造的 JSON 错误。
 - captcha / 验证码 / 人机验证 / 滑块命中时优先归 `captcha_required`，hint 明写「不代为识别或绕过」。

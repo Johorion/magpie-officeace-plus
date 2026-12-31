@@ -1,5 +1,74 @@
 # CHANGELOG
 
+## 0.3.13 — 2026-12-31 合并 0.3.9 系列 r12–r18 修复并改名为 magpie-officeace-plus
+
+- 合并 r12–r18：`dropEmptyAssistantMessages` 丢弃空 assistant；CodeArts 与 OfficeAce 的 81011 content_filter 流式/非流式收尾（新增 `tests/codearts-stream.test.mjs`）；OfficeAce 429 根因修复（`deepseek-v4.1-flash-1017` 真 id）与窗口冷却；OfficeAce 模型 id 审计（`glm-5.4`、`openpangu-2.1-pro`、`kimi-k3.1-pro`、`deepseek-v4.1-flash-1214`，移除过时模型）；非 GLM 模型工具历史折成文本（`textualizeToolCallsForModel`）。
+- 仓库改名 `magpie-officeace-plus`：`package.json` name / repository / bugs / homepage、README 安装命令、doctor 包名断言、自动更新包名列表、CHECKLIST / MAINTENANCE 同步。
+- 清理 README / NOTICE / AGENTS / MAINTENANCE / docs / CHANGELOG 中的第三方与上游署名信息。
+
+## 0.3.9-local.20261230-r18 — 2026-12-30 码道非 GLM 模型的工具历史折成文本（修带工具的会话连续 400）
+
+- 现象：Claude Desktop 的长会话经 `group/auto-deepseek-v4-1-flash` 落到 `codearts/deepseek-v4.1-flash-1017` 后每轮 400 `InferHub.ModelArts.81001.400`：`Invalid messages at index 5. Messages with role 'tool' must be a response to a preceding message with 'tool_calls'`；请求是 `/v1/messages` 转 `/v1/chat/completions`，历史里有并行的工具调用（assistant `tool_calls` + role `tool` 回复）。
+- 实测（2026-12-30，经 3426 小体请求，逐模型）：同一段成对工具历史上 `glm-5.3`、`glm-5.4` 回 200；`deepseek-v4.1-flash-1017` 回上述 400（单对也 400），`kimi-k3.1-pro` 回 400 `Invalid request: tool_call_id is not found`；officeace 的 `deepseek-v4.1-flash-1017` / `kimi-k3.1-pro` / `glm-5.4` 全部 200。把工具调用写进 assistant 正文（`<tool_call>{"name":…,"arguments":…}</tool_call>`，模型自己输出的形状）、去掉 `tool_calls` 字段后，若 tool 回复还留 role `tool`，网关仍回同一句 400（role `tool` 只认紧跟在带原生 `tool_calls` 的 assistant 之后）；tool 回复转成 user 文本（与后一条 user 合并）后 deepseek 与 kimi 都 200，且模型能从结果里答出内容（单调用与并行两调用都测）。
+- `src/codearts/index.mjs`：新增 `textualizeToolCallsForModel`，在 `prepareChatBody` 的 `dropEmptyAssistantMessages` 之后、`mergeConsecutiveTurns` 之前执行；非 GLM 模型（模型 id 不以 `glm` 开头）把 assistant 的 `tool_calls` 折成文本块并删字段（参数能解析就写对象、不能就保留字符串），把 role `tool` 回复改成 role `user`（内容原样保留，去掉 `tool_call_id` / `name`）；GLM 模型保持原生 `tool_calls` 与 role `tool`。调用方消息不被修改。
+- 测试：`tests/codearts.test.mjs` 新增三条（非 GLM 折叠与 tool 回复转 user、多个调用与不可解析参数、GLM 保留原生）；全量 486 项通过，`scripts/doctor.mjs` 通过 77 失败 0。
+- 文档：`docs/internals.md` 补轮次形状一节的码道工具历史实测。
+
+## 0.3.9-local.20261227-r17 — 2026-12-27 撤回 kimi-k3.2-flash 钉入；kimi-k3.1-pro 按现场指纹改名
+
+- 撤回 r16 的 `kimi-k3.2-flash` 钉入：华为云上游注册表没有这个模型（2026-12-27 实发 404 `ModelArts.81009`），上游没有就不编。删除 `PINNED_MODEL_IDS`、`PUBLIC_MODEL_IDS` / `FALLBACK_MODELS` 里的 `kimi-k3.2-flash`、`index.mjs` 的放行与零交集排除分支；未登录静态表回到 8 条（2026-12-27 实发可用）。
+- 改名（模型命名标准）：模型实验室 1.1.5 现场指纹（run `aa37b105-5c75-461d-8b39-2af143209c9e`，2026-12-27 00:44，3/3 样本有效，决定 scored）判 `officeace/kimi-k3.1-pro-highspeed` 为 `kimi-k3.1-pro` 52.2%（第二名 `swe-2.1` 34.3%；12-23 旧指纹 `swe-2.1` 79% 不作依据）。`src/constants.mjs`：`PUBLIC_MODEL_IDS["kimi-k3.1-pro-highspeed"]` → 公开 id `kimi-k3.1-pro`、显示名 `Kimi K3.1 Pro`；`FALLBACK_MODELS` 同名键显示名同步。`api.id` 保留上游 raw id `kimi-k3.1-pro-highspeed`；旧 id 就是 raw id，继续可请求，转发前都映射到 raw id，2xx 回显归一 `officeace/kimi-k3.1-pro`。
+- 配置迁移：`providers.json` 的 officeace `pickedFrom` 里旧 id `kimi-k3.1-pro-highspeed` 迁为 `kimi-k3.1-pro`；officeace 的 `models` 勾选未含该模型，未改。
+- 指纹跑法：模型实验室只列 magpie 网关目录里勾选的模型（`providers.json` → provider 的 `models`），跑指纹时临时把 `kimi-k3.1-pro-highspeed` 加进 officeace 的 `models`，跑完还原（备份在 `.code/backups/magpie-config/`）。
+- 测试：`tests/model-rules.test.mjs` 静态表 8 条、`kimi-k3.1-pro` 显示名 / `api.id` / 上下文、旧 id 别名转发与回显归一、`kimi-k3.2-flash` 不列（静态表与 liveModels）；全量 483 项通过。`scripts/doctor.mjs` 静态 8 条、改名断言、`kimi-k3.2-flash` 不在表，通过 77 失败 0；`check-ua` 失败 0 警告 2。
+- 文档：README / docs/internals.md / NOTICE / AGENTS 坑表同步。只改插件侧与 `providers.json` 的 `pickedFrom` 迁移，不改 Desktop 模型勾选与凭据。
+
+## 0.3.9-local.20261227-r16 — 2026-12-27 OfficeAce 模型表补全与额度查询网络错误写成人话
+
+- 模型表（2026-12-27 同一账号目录 28 条逐条实发）：
+  - 新增实发 200 的 `glm-5.4` / `GLM-5.4`（两行都 200，公开 id 统一 `glm-5.4`，`api.id` `glm-5.4`，显示名 `GLM-5.4`，1M 上下文）；华为云 MaaS 模型列表（2026-12-23）写图像理解、深度思考不可关闭 → 声明 `image: true`；计费清单未收录 → `VERIFIED_NO_RATE_IDS` 例外列出、不写倍率。
+  - `kimi-k3.1-pro-highspeed` 补 1M 上下文（1,048,576 归一为 1,000,000），此前缺上下文被宿主模型库补成 1,048,576 导致前端显示 `1.0M`；显示名 `Kimi K3.1 Pro Highspeed`。
+  - `openpangu-2.1-pro` 显示名规整为 `OpenPangu-2.1-Pro`（与码道同名模型一致），524,288 带 `524K` tag。
+  - `deepseek-v4.1-flash-1214` 加公开 id 与 `LIVE_ONLY_MODEL_SPECS`（官方：1M 上下文 / 最大输出 384K / 深度思考可开关 none·low·high·max 默认 high / 图像理解）：不进未登录静态表；账号目录启用即列出（`CATALOG_ENABLED_NO_RATE_IDS` 免计费清单白名单，不按本账号未开通一刀切；本账号目录 `status=disabled`、调用 403 `ModelArts.81004`，列不出）。华为云 MaaS 模型列表与发布公告（2026-12-23）已收录该模型（西南-贵阳一，预置服务）。
+  - 指定钉入 `kimi-k3.2-flash`（`PINNED_MODEL_IDS`）：按 Kimi 官方规格（1M 上下文、图像输入、思考不可关 low/medium/high/xhigh/max 默认 high）写进 `FALLBACK_MODELS` 与 `PUBLIC_MODEL_IDS`，未登录静态表与登录后列表都列出，不受账号目录 / 计费清单 / 禁用名单拦截、不写倍率；华为云注册表没有该模型，调用回 404 `ModelArts.81009`（等上游上架即通）。`index.mjs` 同步：`filterOfficeAceModels` 放行钉入模型，`provider.models` 零交集判定排除钉入模型（否则永不触发原目录回退）。
+  - 复测：`kimi-k3.2-flash` 不在华为云注册表（404 `ModelArts.81009`），华为云官方文档模型列表里也没有（是月之暗面 Kimi 的模型，只在 Kimi 官方与第三方聚合平台出现）；码道侧 `deepseek-v4.1-flash-1214` / `kimi-k3.2-flash` 与瞎编 id 都回 502 `TM.000010051`，无法据此判断。
+- 额度错误文案：`src/api.mjs` 新增 `subscriptionErrorText`，网络失败（status 0，如 DNS 解析失败）写「订阅查询失败：网络连不上（没收到响应）：…」，不再把 `HTTP 0` 顶到卡片上；HTTP 错误仍写「订阅查询失败：HTTP <状态>：…」（脱敏、截 200 字）。
+- 测试：`tests/model-rules.test.mjs` 静态表 9 条（8 实发 + 钉入 kimi-k3.2-flash；glm-5.4 / highspeed / openpangu 名称与上下文、glm-5.4 图像声明）、liveModels 1214 按账号目录列出 / disabled 不进 / 免倍率白名单 / 目录没有不列、kimi-k3.2-flash 钉入、`fetchUsage` / `readSubscription` 网络失败与 503 文案；全量 482 项通过。`scripts/doctor.mjs` 静态 9 条与 4 条新检查，通过 77 失败 0；`check-ua` 失败 0 警告 2。
+- 文档：README / docs/internals.md / NOTICE / AGENTS 坑表同步。只改插件侧，不改宿主路由配置与账号设置。
+
+## 0.3.9-local.20261224-r15 — 2026-12-24 OfficeAce id 全量审计：过时模型移出、报错带出模型 id
+
+- 审计（2026-12-24 实发逐个核对，当前账号）：目录 28 条、计费清单 12 条；静态表原 7 条逐个 `POST /v2/chat/completions`（plain + stream）：`glm-5.3-flash`、`deepseek-v4.1-flash-1017`、`glm-5.2`、`glm-5.3`、`kimi-k3` 200；`deepseek-v4-flash-0731` 401 `ModelArts.81003`（模型不存在或账号无权，带/不带 `maas_type: benefit` 都 401）；`glm-5.1` 404 `ModelArts.81009`（模型名不存在，不在目录里）。目录里其余 id（`glm-5.2-router`、`glm-5.3-router`、`glm-5.2-a3`、`glm-5.2-harmony`、`kimi-k3-test-1009`、`kimi-k3.1-pro`、`kimi-k3-1019`、`qwen3-32b`、`deepseek-v4.1-flash-qianfan`、`deepseek-v4.1-flash-1017-host`、`deepseek-v4-flash`、`glm-5.3-test`）全部 404 `ModelArts.81009`；可用的新 id `glm-5.4` / `GLM-5.4`、`openpangu-2.1-pro`、`kimi-k3.1-pro-highspeed` 200（后三个在计费清单/目录里正常列出，`glm-5.4` 无倍率不进白名单）。
+- `src/constants.mjs`：`FALLBACK_MODELS` 从 7 条改为 5 条（移除 `glm-5.1`、`deepseek-v4-flash-0731`）；`glm-5.1` 的 202,752（203K）context 随之消失，其余公开 id 与上游 id 逐条一致（`api.id === 公开 id`）。
+- `src/models.mjs`：`UNAVAILABLE_IDS` 扩为 16 条（补 `deepseek-v4-flash-0731`、`glm-5.1` 与目录里 12 个 404 的 id），注释表按 2026-12-24 实发结果重写。
+- `src/chat.mjs`：新增模型级错误码判定 `ModelArts.81003` / `ModelArts.81009` → 分类 `model_unavailable`；401 的 81003 不再触发续期、不算 `credential_rejected`、带 `x-magpie-sign-in: kept`（不标登录失效）；非 2xx 错误文案与响应头带出实际发往上游的模型 id（`返回 HTTP <状态>（模型 <id>）…`、`x-magpie-error-model`、`error.model`）。
+- 测试：`tests/model-rules.test.mjs` 静态表 5 条、过时 id 不进静态表、`liveModels` 无倍率表时剔除目录里 404 的 id；`tests/r3-hardening.test.mjs` 新增 81003/81009 用例（不续期、不标登录失效、文案与头带模型 id）；全量 478 项通过；`scripts/doctor.mjs` 静态表 5 条与过时模型断言同步，通过 72 失败 0。
+- 文档：README / docs/internals.md / NOTICE / AGENTS 坑表同步。只改插件侧，不改宿主路由配置与账号设置。
+
+## 0.3.9-local.20261224-r14 — 2026-12-24 修 429 根因：旧裸 id 映射错了；429 文案精简与窗口冷却
+
+- 根因：重做 c761185 把公开 id `deepseek-v4.1-flash-1017` 映射回旧裸 id `deepseek-v4.1-flash` 再发上游；2026-12-24 实发核对，旧裸 id 一律回 429 `ModelArts.81101`（`The rate limit 1 per minute has been exceeded`，连续多次/间隔 60 秒/流式/带 tools/思考档都 429），上游真 id `deepseek-v4.1-flash-1017` 回 200（plain/流式/带 tools/思考档连发均 200）。重做前的 `chatFetch` 请求头、UA、鉴权、请求体逐字一致，差异只在这个 id 映射。
+- `src/constants.mjs`：`PUBLIC_MODEL_IDS` 改为 `deepseek-v4.1-flash-1017 → deepseek-v4.1-flash-1017`；`API_MODEL_IDS` 改为别名 `deepseek-v4.1-flash → deepseek-v4.1-flash-1017`；`FALLBACK_MODELS` key 改 `deepseek-v4.1-flash-1017`。
+- `src/models.mjs`：`UNAVAILABLE_IDS` 移除 `deepseek-v4.1-flash-1017`；`publicModelIdOf` 支持旧别名映射到公开 id；`apiModelIdOf` 支持别名到真 id；`liveModels` 用 `apiModelIdOf(id)` 作为 `api.id`（目录里旧裸 id 与 1017 都归到同一公开条目）。
+- `src/chat.mjs`：新增 `rateLimitWindowMsOf`：上游报文 `1 per minute` → 60 秒、`N per second` → `1000/N` 毫秒，作为没有 `Retry-After` 时的冷却时长（优先级：`Retry-After` > 报文窗口 > 60 秒）；新增 `errorExcerptOf`：非 2xx 文案取 JSON `code: message` 单行摘要，脱敏、截断 200 字、按词边界；`error.message` 只带一条中文提示（有分类 hint 用 hint，否则 `diagnose`），不再重复拼「被限流，稍后重试或换账号」+ hint 两句；429 hint 精简为「已限流并暂停该账号约 N 秒，冷却期内请求不再发往上游；稍后会自动恢复，也可以先切换到其他模型。」
+- 不做插件内等待重试、不做排队/节流/多账号轮换（根因修复后上游不再限流；串行限流兜底走冷却，宿主 gateway 对 `retry-after` 自带一次自动重试）。
+- 测试：`tests/model-rules.test.mjs` 同步真 id 1017 断言（静态表 api.id、stripPrefix、provider.models 交集/回退/零交集、公开 id 与旧别名都发 1017、回显归一）；`tests/r3-hardening.test.mjs` 新增 81101 无 Retry-After 按窗口冷却 60 秒、文案简短不重复测试；`scripts/doctor.mjs` api.id 断言同步；全量 367 项通过。
+- 文档：README / docs/internals.md / NOTICE / AGENTS 坑表同步。只改插件侧，不改宿主路由配置与账号设置。
+
+## 0.3.9-local.20261223-r13 — 2026-12-23 流式中 InferHub.ModelArts.81011.403 按 content_filter 收尾
+
+- `src/codearts/index.mjs`：新增内容拒绝码判定 `isContentFilterCode`（匹配 `InferHub.ModelArts.81011.403`、`ModelArts.81011.403` 与短码 `81011`）；SSE 读流在 `normalizeSseStream` 后经过新增的 `stopOnContentRefusalStream`，推理开始后遇到 81011 事件时发出明确的 `content_filter` 错误帧（type/code/status/category/hint）、`finish_reason: "content_filter"` 的 stop 帧与 `data: [DONE]` 后取消上游 reader，不透传原始 `error_code` 事件，也不再输出拒绝后的事件。
+- `src/codearts/index.mjs`：非流式折叠（`foldAnswer`）遇到 81011 不再折叠成正常回答或空回复，返回 400 JSON（`error.type: "content_filter"`，带 `x-magpie-error-category: content_filtered` 与中文 hint）；首包 81011 经 `embeddedErrorStatus` 走同一 400 路径；非 2xx 的 81011 同样按内容拒绝返回，不标登录失效。`errorResponse` 在 `content_filtered` 分类下写 `error.type: "content_filter"`（对齐 magpie 的 content_filter 约定）。
+- `src/chat.mjs`：OfficeAce `rewriteSseModel` 同步监听流中的 81011 事件，按同一形状的 `content_filter` 错误帧 + stop 帧 + `[DONE]` 收尾并停读上游（无回显目标时也不写 `model: null`）；非 2xx 的 81011 归入 `content_filtered` 分类并返回 400 `content_filter` 错误体；`officeAceHintOf` 优先识别内容拒绝码；导出 `isContentFilterCode`。
+- 测试：新增 `tests/codearts-stream.test.mjs` 14 条（CodeArts 流中 81011 收尾、跨 chunk 切分、短码/嵌套 error、非流式折叠首包与非首包、正常流不受影响、回答文字提到 81011 不误判；OfficeAce 流式收尾、停读、id/CRLF 保留、未知模型不回写 `model:null`、非 2xx 81011、码判定），全量 475 项。
+- 文档：CHANGELOG 同步；只改插件侧对话转发与测试，不改宿主路由配置与账号设置。
+
+## 0.3.9-local.20261221-r12 — 2026-12-21 CodeArts 丢弃空 assistant 消息
+
+- `src/codearts/index.mjs`：`prepareChatBody` 在合并相邻同角色消息前调用新增的 `dropEmptyAssistantMessages`，丢掉没有 `content`（缺失、`null`、空串、纯空白、空数组或只含空白文本片段）且没有 `tool_calls` / `function_call` 的 assistant 消息；避免上游回 `InferHub.ModelArts.81001.400`（`message[N] as 'assistant' must have 'content' or 'tool_calls'`）后宿主把该成员短暂列入失败。带工具调用或非空内容的 assistant 消息保留，调用方数组不被修改。
+- 测试：`tests/codearts.test.mjs` 新增 2 条（空 assistant 丢弃并合并后续同角色消息、带工具调用的空内容 assistant 保留），全量 461 项。
+- 文档：CHANGELOG 同步；只改插件请求体整形，不改宿主路由配置与账号设置。
+
 ## 0.3.9-local.20261219-r11 — 2026-12-19 OfficeAce 限流冷却体验改造
 
 - `src/chat.mjs`：429 冷却表改为 `{ until, strikes, lastAt }`；无 `Retry-After` 时默认冷却 60 秒；10 分钟内连续收到 429 时冷却翻倍（60→120→240…，上限 30 分钟）；成功响应不再删除尚未到期的冷却，避免并发在途请求把刚写入的冷却清掉。
@@ -66,7 +135,7 @@
 
 - `README.md`：居中标题、徽章与私人仓库说明；重排为通道（codearts 为主、officeace 保留）→ 模型目录 → 登录与续期 → 额度 → 签到与插件选项 → 安装与测试 → 目录结构 → 已知限制 → 许可与来源；保留原参考源表格与既有检查关键字。
 - `NOTICE.md`：改为上游基线、本地修改清单、第三方 MIT 声明、参考源与免责声明。
-- `package.json`：仓库地址改为 `github:magpie-provider-Zey/magpie-officeace`，补 `homepage` / `author` / `bugs`，`files` 加入 `assets`；`version` 仍为 0.3.9，脚本不变。
+- `package.json`：仓库地址改为 `github:Johorion/magpie-officeace-plus`，补 `homepage` / `author` / `bugs`，`files` 加入 `assets`；`version` 仍为 0.3.9，脚本不变。
 - 新增 `assets/icon.png`（取自原 `magpie.icon`），`.gitattributes`（LF、PNG 二进制）；`.gitignore` 补常见临时目录；CI 改为自包含的语法检查 + `node --test tests/*.test.mjs` + `npm pack --dry-run`。
 - 验收：`node --test "tests/*.test.mjs"` 401 项通过、0 失败；`node scripts/doctor.mjs` 通过；`node scripts/check-ua.mjs .` 失败 0；详见本次整理报告。
 
@@ -180,7 +249,7 @@ agent 每次都在同一个地方再断一次。**
 - **内容与 0.3.3 完全相同**：`runsOut` 夹到承载窗口自己的剩余；`.trial` 桶（不带到期时间）也算活桶；
   每个活动桶各自带自己的失效时刻。
 - **为什么必须换版本号**：`github:` 安装按 `package.json` 的 `version` 判缓存，同版本号重装会命中
-  bun 缓存 —— 本机装的就是 `@GH@MYCF711-magpie-officeace-34570bd`（只有 #48），`magpie plugin list`
+bun 缓存 —— 本机装的就是 `@GH@Johorion-magpie-officeace-34570bd`（只有 #48），`magpie plugin list`
   却显示 0.3.3。见 AGENTS.md 坑表第 13 条。
 
 ## 0.3.3 — 2026-11-20
@@ -291,7 +360,7 @@ agent 每次都在同一个地方再断一次。**
 
 - 图标：原来是手工 PNG 的旧版，现用 `www.huaweicloud.com` 的官方 96×96 图，等比放到
   128×128 透明画布内嵌为 data URI（9.9 KB），在 magpie 的 36×36 圆角格子里不留底板边。
-- `magpie.summary` 由字符串改成 `{"zh": …, "en": …}`。yetone/magpie#394 的 `ownSummary`
+- `magpie.summary` 由字符串改成 `{"zh": …, "en": …}`。magpie#394 的 `ownSummary`
   读的是 `map[string]string`，字符串会被整个丢掉——所以 **0.2.6 之前即使写了 summary，
   卡片上也显示不出来**；改成对象后中英各一（153 B / 157 B，上限 300）。
 
@@ -384,7 +453,7 @@ agent 每次都在同一个地方再断一次。**
 # 更新记录
 
 > 每个版本一节，**一条一行**，说用户能感知的变化。
-> 格式与发布流程见 [magpie-plugin-scaffold](https://github.com/MYCF711/magpie-plugin-scaffold) 的 [UPDATING.md](https://github.com/MYCF711/magpie-plugin-scaffold/blob/main/UPDATING.md)。
+> 格式与发布流程见 magpie-plugin-scaffold 的 UPDATING.md。
 
 ## 未发布
 

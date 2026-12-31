@@ -101,49 +101,87 @@ export const EXPIRY_LEAD_MS = 10 * 60 * 1000
 export const TOKEN_RATES_TTL_MS = 20 * 60 * 1000
 
 /**
- * 未登录时的兜底模型表：只列计费清单里已知真实可用的 7 个 id（2026-10-26 实测）。
- *
- * 上下文取公开模型规格（与 magpie 模型库同源），由 `src/model-limits.mjs` 统一归一：
- *   - >= 1,000,000 写 1,000,000（前端显示 1M，不出现 1.0M）；
- *   - < 1,000,000 保留真实值并生成 K tag（`glm-5.1` 202,752 → `203K`）。
- * 上游目录若返回真实 `context_length` / `max_input_tokens`，以目录为准；未知模型不写 limit/tag。
- * 上游目录不返回输出上限，这里不写 `output`，不猜 128K。
- * 版本对齐（红线五件套）：
- *   - 公开 id 带真实日期版本：`deepseek-v4.1-flash` → `deepseek-v4.1-flash-1017`
- *     （2026-12-15 模型实验室指纹判定 1017，概率 87.9%）；
- *   - `api.id` 保留上游 raw id `deepseek-v4.1-flash`；
- *   - 旧公开 id `deepseek-v4.1-flash` 继续作请求别名；
- *   - 转发前映射回 raw id，2xx JSON/SSE 的 `model` 归一到请求公开 id；
- *   - 显示名不带厂商前缀：`DeepSeek V4.1 Flash 1017`。
- * 上游 raw `deepseek-v4.1-flash-1017` 是另一个 404 占位 id（见 UNAVAILABLE_IDS），
- * 只按 upstream id 排除，不影响公开 id 同名条目。
+ * 公开 id ↔ 上游 raw id 与显示名（没有改名时 id === raw id）。
+ * 显示名必须包含公开 id 的字母数字串（前端 rawId 规则只看这个，不看标点/大小写），
+ * 不带厂商前缀，不用 settings 的 modelNames 覆盖顶替。
+ * 2026-12-27 核对：这些名字与宿主模型库里显示的、CodeArts 里的同名模型（OpenPangu-2.1-Pro / GLM-5.4）一致。
+ * 2026-12-27 改名：`kimi-k3.1-pro-highspeed`（上游 raw id）→ 公开 id `kimi-k3.1-pro`、显示名 `Kimi K3.1 Pro`。
+ * 依据：模型实验室 1.1.5 现场指纹（run aa37b105-5c75-461d-8b39-2af143209c9e，3/3 样本有效，决定 scored）
+ * 判 `kimi-k3.1-pro` 52.2%（第二名 `swe-2.1` 34.3%）；12-23 的旧指纹（swe-2.1 79%）已被这次现场测试取代。
+ * `api.id` 保留上游 raw id；旧公开 id 就是 raw id，两种写法都能请求、转发前都映射到 raw id。
  */
 export const PUBLIC_MODEL_IDS = Object.freeze({
-  "deepseek-v4.1-flash": Object.freeze({ id: "deepseek-v4.1-flash-1017", name: "DeepSeek V4.1 Flash 1017" }),
+  "deepseek-v4.1-flash-1017": Object.freeze({ id: "deepseek-v4.1-flash-1017", name: "DeepSeek V4.1 Flash 1017" }),
+  "kimi-k3.1-pro-highspeed": Object.freeze({ id: "kimi-k3.1-pro", name: "Kimi K3.1 Pro" }),
+  "kimi-k3": Object.freeze({ id: "kimi-k3", name: "Kimi K3" }),
+  "glm-5.4": Object.freeze({ id: "glm-5.4", name: "GLM-5.4" }),
+  "glm-5.2": Object.freeze({ id: "glm-5.2", name: "GLM-5.2" }),
+  "glm-5.3": Object.freeze({ id: "glm-5.3", name: "GLM-5.3" }),
+  "glm-5.3-flash": Object.freeze({ id: "glm-5.3-flash", name: "GLM-5.3-Flash" }),
+  "openpangu-2.1-pro": Object.freeze({ id: "openpangu-2.1-pro", name: "OpenPangu-2.1-Pro" }),
+  "deepseek-v4.1-flash-1214": Object.freeze({ id: "deepseek-v4.1-flash-1214", name: "DeepSeek V4.1 Flash 1214" }),
 })
+/** 请求别名 / 旧公开 id → 上游 raw id（旧裸 id 仍可请求，但上游只认 1017）。 */
 export const API_MODEL_IDS = Object.freeze({
-  "deepseek-v4.1-flash-1017": "deepseek-v4.1-flash",
+  "deepseek-v4.1-flash": "deepseek-v4.1-flash-1017",
 })
 
 /**
- * 能力字段来源（2026-12-18 官方文档核对；OfficeAce 模型网关未逐项实测）：
- *   - Huawei MaaS 模型列表（2026-12-15）与 OpenAI 兼容接口（2026-12-15）：
- *     deepseek-v4.1-flash-1017 / deepseek-v4-flash / glm-5.1 / glm-5.2 / glm-5.3；
- *   - 智谱官方文档（glm-5.3-flash）：上下文 1M、输出 128K、文本/图片/视频/文件输入、
- *     思考始终开启、reasoning_effort low/high/max；
- *   - 月之暗面官方文档（kimi-k3）：上下文 1M、文本/图片/视频输入、思考始终开启、
- *     reasoning_effort low/high/max；
- *   - efforts 只写上游接受的档位；不支持的模型不写 variants，避免假旋钮。
+ * 未登录时的兜底模型表：只列 2026-12-27 实发验证可用的 8 个 id（POST /v2/chat/completions 200，含流式）。
+ * `deepseek-v4.1-flash-1214` 的规格在 `LIVE_ONLY_MODEL_SPECS`，只在账号目录启用时列出；华为云上游
+ * 没有的模型（如 `kimi-k3.2-flash`，404 `ModelArts.81009`）不进表。
+ *
+ * 上下文取公开模型规格（与 magpie 模型库同源），由 `src/model-limits.mjs` 统一归一：
+ *   - >= 1,000,000 写 1,000,000（前端显示 1M，不出现 1.0M）；
+ *   - < 1,000,000 保留真实值并生成 K tag。
+ * 上游目录若返回真实 `context_length` / `max_input_tokens`，以目录为准；未知模型不写 limit/tag。
+ * 上游目录不返回输出上限，这里不写 `output`，不猜 128K。
+ * 2026-12-24 实发核对删除两个过时条目（原 7 个）：`glm-5.1` 回 404 `ModelArts.81009`、
+ * `deepseek-v4-flash-0731` 回 401 `ModelArts.81003`（模型不存在或账号无权），见 `UNAVAILABLE_IDS`。
+ * 2026-12-27 核对补上 3 个实发 200 的模型：`kimi-k3.1-pro-highspeed`（raw id；公开 id 按现场指纹定为
+ * `kimi-k3.1-pro`，此前缺上下文，前端被宿主模型库补成 1,048,576 显示 1.0M）、`openpangu-2.1-pro`（此前显示名是小写原始 id）、
+ * `glm-5.4`（目录里两行 glm-5.4 / GLM-5.4，均 200；不在计费清单所以没倍率，见 `VERIFIED_NO_RATE_IDS`）。
+ * 版本对齐（红线五件套）：
+ *   - 公开 id 带真实日期版本：`deepseek-v4.1-flash-1017`（2026-12-15 模型实验室指纹判定 1017，概率 87.9%）；
+ *   - 上游对旧裸 id `deepseek-v4.1-flash` 回 429 `ModelArts.81101`（每分钟 1 次限流），
+ *     对真 id `deepseek-v4.1-flash-1017` 才正常 200（2026-12-24 实发核对，含流式/工具/思考档），
+ *     所以 `api.id` 直接是上游 real id `deepseek-v4.1-flash-1017`，不再映射回旧裸 id；
+ *   - 旧公开 id `deepseek-v4.1-flash` 继续作请求别名（见 API_MODEL_IDS），转发前映射到 1017；
+ *   - 2xx JSON/SSE 的 `model` 归一到请求公开 id；
+ *   - 显示名不带厂商前缀：`DeepSeek V4.1 Flash 1017`。
+ * 能力字段：华为云 MaaS 模型列表（2026-12-23 更新）写明 `glm-5.4` 支持图像理解、深度思考（不可关闭），
+ * 故 `glm-5.4` 声明 `image: true`；`openpangu-2.1-pro` 官方写深度思考（可开关），`kimi-k3.1-pro-highspeed`
+ * 没有官方来源。这三个都没有官方 API 档位值，只写上下文，不声明思考档（不猜、不造档位）。
  */
 export const FALLBACK_MODELS = {
-  "glm-5.3-flash": { name: "GLM-5.3 Flash", context: 1_000_000, image: true, reasoning: true, efforts: ["low", "high", "max"] },
-  "deepseek-v4.1-flash": { name: "DeepSeek V4.1 Flash 1017", context: 1_048_576, image: true, reasoning: true, efforts: ["none", "low", "high", "max"] },
-  "deepseek-v4-flash-0731": { name: "DeepSeek-V4-Flash-0731", context: 1_000_000, image: false, reasoning: true, efforts: [] },
-  "glm-5.1": { name: "GLM-5.1", context: 202_752, image: false, reasoning: true, efforts: [] },
+  "glm-5.3-flash": { name: "GLM-5.3-Flash", context: 1_000_000, image: true, reasoning: true, efforts: ["low", "high", "max"] },
+  "deepseek-v4.1-flash-1017": { name: "DeepSeek V4.1 Flash 1017", context: 1_048_576, image: true, reasoning: true, efforts: ["none", "low", "high", "max"] },
   "glm-5.2": { name: "GLM-5.2", context: 1_000_000, image: false, reasoning: true, efforts: ["none", "high", "max"] },
   "glm-5.3": { name: "GLM-5.3", context: 1_000_000, image: false, reasoning: true, efforts: ["low", "high", "max"] },
-  "kimi-k3": { name: "Kimi-K3", context: 1_048_576, image: true, reasoning: true, efforts: ["low", "high", "max"] },
+  "kimi-k3": { name: "Kimi K3", context: 1_048_576, image: true, reasoning: true, efforts: ["low", "high", "max"] },
+  "kimi-k3.1-pro-highspeed": { name: "Kimi K3.1 Pro", context: 1_048_576 },
+  "openpangu-2.1-pro": { name: "OpenPangu-2.1-Pro", context: 524_288 },
+  "glm-5.4": { name: "GLM-5.4", context: 1_000_000, image: true },
 }
+
+/**
+ * 只在账号实时目录启用时列出的已知模型规格（不进未登录静态表，不受本账号是否开通影响）。
+ *
+ * `deepseek-v4.1-flash-1214`：华为云 MaaS 已上线（2026-12-23 模型列表 / 发布公告，西南-贵阳一）；
+ * 规格按官方：1M 上下文（1,048,576 归一为 1,000,000）/ 最大输出 384K / 深度思考可开关
+ * （none / low / high / max，默认 high）/ 图像理解（同 1017）。本账号目录里 `status=disabled`、
+ * 调用回 403 `ModelArts.81004`（预置服务未开通）—— 不强求列出；别账号开通后目录启用即列出，
+ * 也免计费清单白名单拦截（见 `CATALOG_ENABLED_NO_RATE_IDS`）。
+ */
+export const LIVE_ONLY_MODEL_SPECS = Object.freeze({
+  "deepseek-v4.1-flash-1214": Object.freeze({
+    name: "DeepSeek V4.1 Flash 1214",
+    context: 1_048_576,
+    image: true,
+    reasoning: true,
+    efforts: ["none", "low", "high", "max"],
+  }),
+})
 
 /**
  * 推理域基址。

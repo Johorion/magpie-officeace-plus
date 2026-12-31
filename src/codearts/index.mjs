@@ -1024,6 +1024,16 @@ function prepareChatBody(parsed, { thinking = true, effort } = {}) {
   if (!parsed || typeof parsed.model !== "string" || !Array.isArray(parsed.messages)) return null
   const body = { ...parsed, model: upstreamModelId(parsed.model) }
   const names = shortenToolNames(body)
+  // An assistant turn with neither content nor tool calls is refused by the
+  // gateway (`InferHub.ModelArts.81001.400`: "message[N] as 'assistant' must
+  // have 'content' or 'tool_calls'"). Agent histories can contain such turns
+  // after a rebuild; drop them before the turn order is joined.
+  const cleaned = dropEmptyAssistantMessages(body)
+  if (cleaned) body.messages = cleaned
+  // Some CodeArts models refuse native `tool_calls` in the history (see
+  // textualizeToolCallsForModel); the call goes into the assistant text then.
+  const textual = textualizeToolCallsForModel(body)
+  if (textual) body.messages = textual
   // Before anything is signed: the gateway refuses the turn order itself, so
   // a caller that talks in several user messages in a row never gets an answer.
   const turns = mergeConsecutiveTurns(body)
@@ -1111,6 +1121,49 @@ function mergeConsecutiveTurns(body) {
   return touched ? merged : null
 }
 
+/**
+ * Drop assistant turns that carry neither content nor tool calls. Returns the
+ * new message list, or null when every assistant turn has something to say
+ * (so the caller keeps the body it was given). The caller's list is never
+ * mutated.
+ */
+function dropEmptyAssistantMessages(body) {
+  const messages = body.messages
+  if (!Array.isArray(messages)) return null
+  let touched = false
+  const kept = []
+  for (const message of messages) {
+    if (isEmptyAssistantTurn(message)) {
+      touched = true
+      continue
+    }
+    kept.push(message)
+  }
+  return touched ? kept : null
+}
+
+function isEmptyAssistantTurn(message) {
+  if (!message || typeof message !== "object" || message.role !== "assistant") return false
+  if (hasCalls(message)) return false
+  return isEmptyContent(message.content)
+}
+
+function isEmptyContent(content) {
+  if (content === undefined || content === null) return true
+  if (typeof content === "string") return content.trim() === ""
+  if (Array.isArray(content)) {
+    return content.every((part) => {
+      if (typeof part === "string") return part.trim() === ""
+      if (!part || typeof part !== "object") return true
+      if (part.type === "text" || part.type === "input_text" || part.type === "output_text") {
+        return String(part.text ?? "").trim() === ""
+      }
+      return false
+    })
+  }
+  return false
+}
+
 /** Can these two adjacent messages be read as one turn? */
 function joinableTurn(a, b) {
   if (!a || typeof a !== "object" || !b || typeof b !== "object") return false
@@ -1124,6 +1177,86 @@ function joinableTurn(a, b) {
 function hasCalls(message) {
   const calls = message.tool_calls ?? message.function_call
   return Array.isArray(calls) ? calls.length > 0 : calls != null
+}
+
+/**
+ * CodeArts refuses an assistant turn that carries native `tool_calls` on some
+ * models, while the same call written as text is taken (measured 2026-12-30 on
+ * the /api/v1 chat route, small bodies):
+ *   - `deepseek-v4.1-flash-1017`: 400 InferHub.ModelArts.81001.400 "Invalid
+ *     messages at index N. Messages with role 'tool' must be a response to a
+ *     preceding message with 'tool_calls'" — even for one properly paired
+ *     assistant(tool_calls) + tool message; the same body on `glm-5.3` /
+ *     `glm-5.4` answers 200;
+ *   - `kimi-k3.1-pro`: 400 InferHub.ModelArts.81001.400 "Invalid request:
+ *     tool_call_id is not found" for the same body;
+ *   - (officeace's gateway takes the native shape for all of its models.)
+ * The same history with each call written into the assistant text as
+ * `<tool_call>{"name":…,"arguments":…}</tool_call>` — the markup those models
+ * write themselves — answers 200, and the model reads the result back
+ * (deepseek answered from the tool result in the probe). A `role: "tool"`
+ * message only passes right after an assistant that keeps native
+ * `tool_calls`, so with the calls folded the replies go as user text too (the
+ * gateway still answers 400 "…role 'tool' must be a response to a preceding
+ * message with 'tool_calls'" otherwise — seen on the real request through
+ * magpie). So for non-GLM models rewrite each assistant `tool_calls` turn
+ * into that text and drop the field, and turn each `tool` reply into a user
+ * message (its content kept as it is, id and name dropped; the turn merge
+ * then joins it with the user message after it). Nothing the caller said is
+ * lost (name and arguments move verbatim, as JSON, into the content). GLM
+ * models keep the native shape (`glm-5.3` / `glm-5.4` took it). Returns the
+ * new list, or null when there is nothing to change.
+ */
+function textualizeToolCallsForModel(body) {
+  const messages = body.messages
+  if (!Array.isArray(messages) || messages.length === 0) return null
+  if (/^glm/i.test(String(body.model ?? ""))) return null
+  let touched = false
+  const out = []
+  for (const message of messages) {
+    if (message && message.role === "tool") {
+      // A tool reply is accepted only right after an assistant with native
+      // `tool_calls`, which is gone above: hand its content over as the next
+      // user turn instead (content kept; the id and name are dropped).
+      const { tool_call_id: _id, name: _name, ...rest } = message
+      out.push({ ...rest, role: "user" })
+      touched = true
+      continue
+    }
+    if (!message || message.role !== "assistant" || !Array.isArray(message.tool_calls) || message.tool_calls.length === 0) {
+      out.push(message)
+      continue
+    }
+    const blocks = message.tool_calls.map((call) => {
+      const fn = asRecord(call?.function ?? call)
+      const name = typeof fn.name === "string" ? fn.name : ""
+      let args = fn.arguments
+      if (typeof args === "string") {
+        try {
+          args = JSON.parse(args)
+        } catch {
+          /* keep the raw string */
+        }
+      }
+      return `<tool_call>\n${JSON.stringify({ name, arguments: args ?? {} })}\n</tool_call>`
+    })
+    const text = contentText(message.content)
+    const next = { ...message, content: [text, ...blocks].filter((s) => s.length > 0).join("\n") }
+    delete next.tool_calls
+    out.push(next)
+    touched = true
+  }
+  return touched ? out : null
+}
+
+/** The text of a message content: a string as it is, parts joined by newlines. */
+function contentText(content) {
+  if (typeof content === "string") return content
+  if (!Array.isArray(content)) return ""
+  return content
+    .map((part) => (part && typeof part === "object" && typeof part.text === "string" ? part.text : ""))
+    .filter((s) => s.length > 0)
+    .join("\n")
 }
 
 function joinableContent(content) {
@@ -1863,6 +1996,123 @@ function normalizeCompletion(completion, requestedModel) {
   return changed
 }
 
+/** The code of an event that is the gateway's content refusal (never an answer), or "". */
+function contentRefusalCodeOfEvent(ev) {
+  if (!ev || typeof ev !== "object") return ""
+  if (Array.isArray(ev.choices) && ev.choices.length > 0) return ""
+  const code = errorCodeOf(JSON.stringify(ev))
+  return isContentFilterCode(code) ? code : ""
+}
+
+/** The error frame + stop frame + `[DONE]` that end a streamed reply the gateway refused. */
+function contentRefusalFrames(code, text, { id = "", model = "" } = {}) {
+  const message = withHintMessage(
+    firstOf(errorMessageOf(text), "上游内容过滤拦截（403）：请调整提示词或输入内容后重试。"),
+    HINT_403_CONTENT,
+  )
+  const error = {
+    message,
+    type: "content_filter",
+    code: code || "InferHub.ModelArts.81011.403",
+    status: 400,
+    category: "content_filtered",
+    hint: HINT_403_CONTENT,
+  }
+  const chunk = {
+    id: id || `chatcmpl-${randomHex(12)}`,
+    object: "chat.completion.chunk",
+    created: Math.floor(Date.now() / 1000),
+    choices: [{ index: 0, delta: {}, finish_reason: "content_filter" }],
+  }
+  if (model) chunk.model = model
+  return `data: ${JSON.stringify({ error })}\n\n`
+    + `data: ${JSON.stringify(chunk)}\n\n`
+    + "data: [DONE]\n\n"
+}
+
+/**
+ * Stop an SSE stream at the gateway's content refusal
+ * (`InferHub.ModelArts.81011.403`, after reasoning has begun): the refusal
+ * event is never passed through as an opaque event or folded into an empty
+ * answer. It becomes an explicit `content_filter` error frame, a stop frame
+ * (`finish_reason: "content_filter"`), `[DONE]`, and the upstream reader is
+ * cancelled. Every other event passes byte for byte.
+ */
+function stopOnContentRefusalStream(stream, requestedModel = null) {
+  const dec = new TextDecoder()
+  const enc = new TextEncoder()
+  const reader = stream.getReader()
+  let pending = ""
+  let lastId = ""
+  let finished = false
+  const cancelUpstream = () => {
+    if (finished) return
+    finished = true
+    void reader.cancel().catch(() => {})
+  }
+  const one = (l) => {
+    const t = l.replace(/\r$/, "")
+    if (!t.startsWith("data:")) return { out: l, stopped: false }
+    const payload = t.slice(5).trim()
+    if (!payload || payload === "[DONE]") return { out: l, stopped: false }
+    const ev = safeJson(payload)
+    if (!ev || typeof ev !== "object") return { out: l, stopped: false }
+    if (typeof ev.id === "string" && ev.id) lastId = ev.id
+    const code = contentRefusalCodeOfEvent(ev)
+    if (!code) return { out: l, stopped: false }
+    return { out: "", stopped: true, frames: contentRefusalFrames(code, payload, { id: lastId, model: requestedModel ?? "" }) }
+  }
+  return new ReadableStream({
+    async pull(controller) {
+      for (;;) {
+        if (finished) {
+          controller.close()
+          return
+        }
+        let idx
+        let advanced = false
+        let produced = false
+        while ((idx = pending.indexOf("\n")) >= 0) {
+          const l = pending.slice(0, idx)
+          pending = pending.slice(idx + 1)
+          const r = one(l)
+          if (r.stopped) {
+            finished = true
+            controller.enqueue(enc.encode(r.frames))
+            cancelUpstream()
+            controller.close()
+            return
+          }
+          controller.enqueue(enc.encode(r.out + "\n"))
+          produced = true
+          advanced = true
+        }
+        // Yield only after complete lines produced output; a partial line
+        // keeps reading so EOF still flushes it.
+        if (advanced && produced) return
+        const { done, value } = await reader.read()
+        if (done) {
+          finished = true
+          pending += dec.decode()
+          if (pending) {
+            const r = one(pending)
+            pending = ""
+            controller.enqueue(enc.encode(r.stopped ? r.frames : r.out))
+          }
+          controller.close()
+          return
+        }
+        pending += dec.decode(value, { stream: true })
+      }
+    },
+    cancel(reason) {
+      if (finished) return
+      finished = true
+      return reader.cancel(reason)
+    },
+  })
+}
+
 /**
  * An SSE stream normaliser, line-by-line across chunks:
  * - preserves LF / CRLF / blank lines byte-for-byte for untouched events;
@@ -2166,6 +2416,26 @@ function isRateLimitCode(code) {
   return /4291|8111\d|(^|\.)429(\.|$)/.test(String(code ?? ""))
 }
 
+/**
+ * The gateway's content refusal once reasoning has begun:
+ * `InferHub.ModelArts.81011.403` (or its short `81011`). A refusal of this
+ * request, not of the account — no retry, no failover to another account.
+ */
+const CONTENT_FILTER_CODE = /(?:^|\.)81011(?:\.|$)|ModelArts\.81011\./i
+
+function isContentFilterCode(value) {
+  return CONTENT_FILTER_CODE.test(String(value ?? ""))
+}
+
+/** The gateway's content refusal as an OpenAI error body (`type: "content_filter"`). */
+function contentFilteredResponse(code, text) {
+  const said = withHintMessage(
+    firstOf(errorMessageOf(text), "上游内容过滤拦截（403）：请调整提示词或输入内容后重试。"),
+    HINT_403_CONTENT,
+  )
+  return errorResponse(400, code || "InferHub.ModelArts.81011.403", said, hintHeaders("content_filtered", HINT_403_CONTENT))
+}
+
 // ---- 错误分类、中文提示与 Retry-After -------------------------------------
 
 const HINT_402 = "上游返回 402（额度/余额不足）：请检查账号积分、套餐或余额是否还有余量；插件不代扣费，稍后或换账号再试。"
@@ -2186,6 +2456,7 @@ const CONTENT_403_PATTERN = /内容|content[\s_-]?filter|审核|sensitive|违规
 
 /** Classify a 403 into risk / content-filter / permission, with a Chinese hint. */
 function classifyForbidden(code, text = "") {
+  if (isContentFilterCode(code)) return { category: "content_filtered", hint: HINT_403_CONTENT }
   const body = `${code ?? ""} ${text ?? ""}`
   if (RISK_403_PATTERN.test(body)) return { category: "risk_control", hint: HINT_403_RISK }
   if (CONTENT_403_PATTERN.test(body)) return { category: "content_filtered", hint: HINT_403_CONTENT }
@@ -2200,6 +2471,7 @@ function hintForFailure(status, { code = "", text = "", error = null } = {}) {
   if (error && (error.name === "AbortError" || /abort/i.test(String(error.name ?? "")))) {
     return { category: "aborted", hint: error.hint || HINT_ABORT }
   }
+  if (isContentFilterCode(code)) return { category: "content_filtered", hint: HINT_403_CONTENT }
   if (status === 402) return { category: "quota_exhausted", hint: HINT_402 }
   if (status === 403) return classifyForbidden(code, text)
   if (status === 404) return { category: "model_unavailable", hint: HINT_404 }
@@ -2306,6 +2578,7 @@ function isGenericParamRefusal(code, message = "") {
  */
 function embeddedErrorStatus(code, message = "") {
   if (isGenericParamRefusal(code, message)) return 502
+  if (isContentFilterCode(code)) return 400
   if (isRateLimitCode(code)) return 429
   if (/(^|\.)40[0-4](\.|$)|InferHub\.400[0-9]\./.test(String(code ?? ""))) return 400
   if (isNotMultimodal(code)) return 400
@@ -2502,6 +2775,10 @@ async function foldAnswer(res, head, names = null, fix = null, requestedModel = 
   const headers = streamHeaders(res.headers)
   headers.set("content-type", "application/json")
   const events = parseSseEvents(text)
+  const refusal = events.find((ev) => contentRefusalCodeOfEvent(ev))
+  if (refusal) {
+    return contentFilteredResponse(contentRefusalCodeOfEvent(refusal), JSON.stringify(refusal))
+  }
   if (events.some((ev) => Array.isArray(ev.choices) && ev.choices.length > 0)) {
     const folded = fixDsmlCompletion(completionFromChunks(events, requestedModel), fix)
     return new Response(JSON.stringify(restoreToolNames(folded, names)), { status: res.status, statusText: res.statusText, headers })
@@ -2525,8 +2802,12 @@ function errorResponse(status, code, message, extraHeaders = {}) {
   const said = redactText(String(message ?? ""))
   // The gateway usually writes its code in its own words already (`… (InferHub.001001005.400)`): don't say it twice.
   const suffix = code && !said.includes(code) ? ` (${code})` : ""
+  // magpie reads a refusal by its `content_filter` error type (plugins#1264).
+  const type = extraHeaders["x-magpie-error-category"] === "content_filtered"
+    ? "content_filter"
+    : status === 429 ? "rate_limit_exceeded" : "upstream_error"
   return new Response(
-    JSON.stringify({ error: { message: `${said}${suffix}`, type: status === 429 ? "rate_limit_exceeded" : "upstream_error", code: code || null } }),
+    JSON.stringify({ error: { message: `${said}${suffix}`, type, code: code || null } }),
     { status, headers: { "content-type": "application/json", ...extraHeaders } },
   )
 }
@@ -2926,7 +3207,10 @@ async function signedFetch(cred, input, init, context) {
           // multi-line data + [DONE] stop/synthesis, before the gateway's own
           // snapshot shape is rewritten.
           const normalized = normalizeSseStream(raw, parsed?.model ?? null)
-          const fixedRaw = fix ? fixDsmlInStream(normalized, fix) : normalized
+          // A content refusal after reasoning has begun (`InferHub.ModelArts.81011.403`)
+          // ends the answer as an explicit `content_filter` error + stop frame.
+          const guarded = stopOnContentRefusalStream(normalized, parsed?.model ?? null)
+          const fixedRaw = fix ? fixDsmlInStream(guarded, fix) : guarded
           // The snapshot rewrite runs after, and always: it is the answer's own
           // shape, and a tool-name pass that skips it (no tool was cut) would
           // hand the agent the snapshot shape instead of `delta.content`.
@@ -2953,6 +3237,9 @@ async function signedFetch(cred, input, init, context) {
         }
         return signInExpiredResponse(text)
       }
+      // A content refusal is this request's own answer, whatever status it came with:
+      // an explicit `content_filter` 400, never a raw event or a sign-in mark.
+      if (!res.ok && isContentFilterCode(code)) return contentFilteredResponse(code, text)
       if (res.status === 403) {
         const info = hintForFailure(403, { code, text })
         return rebuildResponse(res, text, {
@@ -4538,11 +4825,11 @@ export const _internal = {
   claimBenefit, ensureBenefitClaimed, parseAgentModel, fetchAgentModels,
   readGrants, recordGrant, readUnconfirmed, recordUnconfirmed, grantExpiry, grantBatches, soonestLapse, fetchCreditBatches,
   PACKAGE_CREDIT_PAGE_URL, OPS_CREDIT_OVERVIEW_URL, OPS_CREDIT_CAMPAIGN_URL,
-  toBytes, isBenefitModel, prepareChatBody, mergeConsecutiveTurns, joinContent, signedFetch, signedGet,
+  toBytes, isBenefitModel, prepareChatBody, dropEmptyAssistantMessages, mergeConsecutiveTurns, joinContent, signedFetch, signedGet,
   TOOL_NAME_LIMIT, cutToolName, shortenToolNames, restoreToolNames, restoreToolNamesInStream,
   DSML_ALIASES, dsmlNameFix, fixDsmlNames, fixDsmlCompletion, fixDsmlInStream, antmlToDsml, toolCallFnToDsml, xmlCallToDsml,
   parseSseEvents, errorCodeOf, errorMessageOf, isStaleCredential, isRateLimitCode, embeddedErrorStatus, isNotMultimodal, classifyHead,
-  eventHasContent, snapshotToDeltaStream,
+  eventHasContent, snapshotToDeltaStream, isContentFilterCode, contentRefusalCodeOfEvent, contentRefusalFrames, stopOnContentRefusalStream, contentFilteredResponse,
   peekAnswer, completionFromChunks, createConcurrencyGate, delay, retryDelayMs,
   isRegularModel, queueInfoOf, waitInQueue, TRACE_QUEUE_URL, SESSION_HEADER,
   snapRequest, dailyCheckin,
